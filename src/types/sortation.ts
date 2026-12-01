@@ -1,0 +1,110 @@
+export type GeocodeProvider = 'maptiler' | 'google' | 'manual' | 'none';
+
+export type ActiveGeocodeEngine = 'maptiler' | 'google';
+
+export type ParcelStatus =
+  | 'MATCHED'
+  | 'EXCEPTION_GEOCODE'
+  | 'EXCEPTION_OUT_OF_ZONE'
+  | 'MANUAL_RESOLVED';
+
+export type ScanResultStatus = 'SUCCESS' | 'DUPLICATE' | 'EXCEPTION' | 'NOT_FOUND';
+
+export type DataScope = '3d' | 'all';
+
+export interface LatLng {
+  lat: number;
+  lng: number;
+}
+
+export interface PolygonShape {
+  outer: LatLng[];
+  holes: Array<{ points: LatLng[] }>;
+}
+
+export interface BoundingBox {
+  minLat: number;
+  minLng: number;
+  maxLat: number;
+  maxLng: number;
+}
+
+export interface DispatchZone {
+  id: string;
+  code: string;
+  name: string;
+  sourceField: string;
+  color: string;
+  bbox: BoundingBox;
+  polygons: PolygonShape[];
+  updatedAt?: number;
+}
+
+export interface ParsedKmlFeature {
+  id: string;
+  name: string;
+  description: string;
+  properties: Record<string, string>;
+  polygons: PolygonShape[];
+  bbox: BoundingBox;
+}
+
+export interface ParcelRecord {
+  trackingNumber: string;
+  city: string;
+  district: string;
+  cleanedAddress: string;
+  lat: number | null;
+  lng: number | null;
+  geocodeProvider: GeocodeProvider;
+  geocodeConfidence: string;
+  geocodeExpiresAt: number | null;
+  dispatchCode: string;
+  zoneName: string;
+  status: ParcelStatus;
+  scanCount: number;
+  scannedAt?: number | null;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface ParcelStats {
+  total: number;
+  matched: number;
+  exceptions: number;
+  scanned: number;
+}
+
+export interface ScanLogRecord {
+  id?: string;
+  trackingNumber: string;
+  dispatchCode: string;
+  resultStatus: ScanResultStatus;
+  deviceLabel: string;
+  timestamp?: number;
+}
+
+export interface RawExcelParcelRow {
+  trackingNumber: string;
+  city: string;
+  district: string;
+  rawAddress: string;
+  cleanedAddress: string;
+}
+
+export interface GeocodeBatchItemResponse {
+  id: string;
+  ok: boolean;
+  lat: number | null;
+  lng: number | null;
+  provider: ActiveGeocodeEngine | 'none';
+  confidence: string;
+  formattedAddress: string;
+  quotaExceeded?: boolean;
+  error?: string;
+}
+
+export interface ProviderStatus {
+  maptilerConfigured: boolean;
+  googleConfigured: boolean;
+}

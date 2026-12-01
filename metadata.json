@@ -1,0 +1,6 @@
+{
+  "name": "HK SortHub — 香港中轉倉分撥掃描系統",
+  "description": "香港中轉倉庫包裹到倉掃描與分撥代碼計算系統，支援鏡頭條碼掃描、KML/KMZ 多邊形區域匯入，以及 MapTiler 與 Google Maps 雙地理編碼引擎。",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
