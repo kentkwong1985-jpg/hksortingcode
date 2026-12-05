@@ -1,3 +1,5 @@
+export type ScanSoundMode = 'do' | 'tts';
+
 let audioCtx: AudioContext | null = null;
 
 function ensureAudioContext(): AudioContext | null {
@@ -15,23 +17,32 @@ function ensureAudioContext(): AudioContext | null {
 }
 
 /**
- * Unlocks Web Audio API on first user gesture so continuous hands-free barcode scans
- * can reliably emit the "DO" beep on mobile browsers (iOS Safari / Android Chrome).
+ * Unlocks Web Audio API & SpeechSynthesis on user gesture so continuous hands-free
+ * camera scans reliably emit audio on mobile browsers (iOS Safari / Android Chrome).
  */
 export function unlockAudioContext(): void {
   const ctx = ensureAudioContext();
-  if (!ctx) return;
-  if (ctx.state === 'suspended') {
-    ctx.resume().catch(() => {});
+  if (ctx) {
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+    try {
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      source.start(0);
+    } catch {
+      // Ignore if browser restricts playback
+    }
   }
-  try {
-    const buffer = ctx.createBuffer(1, 1, 22050);
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-    source.start(0);
-  } catch {
-    // Ignore if browser still restricts playback
+
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.getVoices();
+    } catch {
+      // Ignore
+    }
   }
 }
 
@@ -66,14 +77,69 @@ function playTone(
 export function playDoSuccessBeep(): void {
   const ctx = ensureAudioContext();
   if (!ctx) return;
-  // Crisp C6 (1046.5 Hz) "DO" scanner tone with soft upper harmonic for clarity on phone speakers
   playTone(ctx, 1046.5, 0, 0.14, 'triangle', 0.42);
   playTone(ctx, 2093.0, 0, 0.12, 'sine', 0.16);
 }
 
+/**
+ * Formats dispatch codes (e.g. "KT-002", "CA1") so TTS pronounces each letter/digit distinctly.
+ */
+export function formatCodeForSpeech(code: string): string {
+  const clean = (code || '').trim();
+  if (!clean) return '';
+
+  return clean
+    .replace(/[-_]+/g, ' ')
+    .replace(/([A-Za-z0-9])/g, ' $1 ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function pickPreferredSpeechVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  if (!voices.length) return null;
+
+  const preferredLangs = ['zh-HK', 'yue-Hant-HK', 'zh-TW', 'zh-CN', 'en-HK', 'en-US'];
+  for (const lang of preferredLangs) {
+    const match = voices.find((v) => v.lang.toLowerCase() === lang.toLowerCase());
+    if (match) return match;
+  }
+  return voices.find((v) => v.lang.toLowerCase().startsWith('zh')) || voices[0];
+}
+
+export function speakDispatchCode(text: string, fallbackToDo = true): void {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    if (fallbackToDo) playDoSuccessBeep();
+    return;
+  }
+
+  try {
+    const synth = window.speechSynthesis;
+    synth.cancel();
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    const voice = pickPreferredSpeechVoice();
+    if (voice) {
+      utterance.voice = voice;
+      utterance.lang = voice.lang;
+    } else {
+      utterance.lang = 'zh-HK';
+    }
+    utterance.rate = 1.05;
+    utterance.pitch = 1.0;
+    utterance.volume = 1.0;
+
+    synth.speak(utterance);
+  } catch {
+    if (fallbackToDo) playDoSuccessBeep();
+  }
+}
+
 export function playScanFeedback(
   kind: 'SUCCESS' | 'DUPLICATE' | 'EXCEPTION' | 'NOT_FOUND',
-  enabled: boolean
+  enabled: boolean,
+  options?: { soundMode?: ScanSoundMode; dispatchCode?: string }
 ) {
   if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
     if (kind === 'SUCCESS') navigator.vibrate(60);
@@ -83,28 +149,43 @@ export function playScanFeedback(
 
   if (!enabled) return;
 
-  try {
-    const ctx = ensureAudioContext();
-    if (!ctx) return;
+  const soundMode: ScanSoundMode = options?.soundMode || 'do';
+  const dispatchCode = (options?.dispatchCode || '').trim();
 
-    const trigger = () => {
-      if (kind === 'SUCCESS') {
-        playDoSuccessBeep();
-      } else if (kind === 'DUPLICATE') {
-        // Double "DO-DO" to alert duplicate parcel scan while still showing dispatch code
+  try {
+    if (kind === 'SUCCESS') {
+      if (soundMode === 'tts' && dispatchCode) {
+        speakDispatchCode(formatCodeForSpeech(dispatchCode), true);
+        return;
+      }
+      playDoSuccessBeep();
+      return;
+    }
+
+    if (kind === 'DUPLICATE') {
+      if (soundMode === 'tts' && dispatchCode) {
+        speakDispatchCode(`重複 ${formatCodeForSpeech(dispatchCode)}`, true);
+        return;
+      }
+      const ctx = ensureAudioContext();
+      if (!ctx) return;
+      const triggerDup = () => {
         playTone(ctx, 1046.5, 0, 0.09, 'triangle', 0.36);
         playTone(ctx, 1046.5, 0.13, 0.11, 'triangle', 0.36);
-      } else {
-        playTone(ctx, 280, 0, 0.16, 'sawtooth', 0.2);
-        playTone(ctx, 196, 0.17, 0.24, 'sawtooth', 0.22);
-      }
-    };
-
-    if (ctx.state === 'suspended') {
-      ctx.resume().then(trigger).catch(() => {});
-    } else {
-      trigger();
+      };
+      if (ctx.state === 'suspended') ctx.resume().then(triggerDup).catch(() => {});
+      else triggerDup();
+      return;
     }
+
+    const ctx = ensureAudioContext();
+    if (!ctx) return;
+    const triggerErr = () => {
+      playTone(ctx, 280, 0, 0.16, 'sawtooth', 0.2);
+      playTone(ctx, 196, 0.17, 0.24, 'sawtooth', 0.22);
+    };
+    if (ctx.state === 'suspended') ctx.resume().then(triggerErr).catch(() => {});
+    else triggerErr();
   } catch {
     // Ignore audio errors
   }

@@ -17,7 +17,13 @@ import {
 import { ParcelRecord, ScanLogRecord, ScanResultStatus } from '../types/sortation';
 import { scanParcelLocal } from '../services/localDbService';
 import { normalizeTrackingNumber } from '../utils/geoMath';
-import { playDoSuccessBeep, playScanFeedback, unlockAudioContext } from '../utils/sound';
+import {
+  playDoSuccessBeep,
+  playScanFeedback,
+  ScanSoundMode,
+  speakDispatchCode,
+  unlockAudioContext,
+} from '../utils/sound';
 
 interface ScannerTerminalProps {
   recentLogs: ScanLogRecord[];
@@ -50,6 +56,10 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [soundMode, setSoundMode] = useState<ScanSoundMode>(() => {
+    if (typeof window === 'undefined') return 'do';
+    return window.localStorage.getItem('hk_sorthub_sound_mode') === 'tts' ? 'tts' : 'do';
+  });
   const [manualSheetOpen, setManualSheetOpen] = useState(false);
   const [manualInput, setManualInput] = useState('');
   const [isQuerying, setIsQuerying] = useState(false);
@@ -90,7 +100,10 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
           timestampStr: timeStr,
         });
 
-        playScanFeedback(res.resultStatus, soundEnabled);
+        playScanFeedback(res.resultStatus, soundEnabled, {
+          soundMode,
+          dispatchCode: res.parcel?.dispatchCode,
+        });
         onScanSuccess?.();
       } catch (err) {
         console.error('Scan lookup error:', err);
@@ -99,8 +112,13 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
         isProcessingRef.current = false;
       }
     },
-    [soundEnabled, onScanSuccess]
+    [soundEnabled, soundMode, onScanSuccess]
   );
+
+  const onDetectRef = useRef(handleBarcodeDetected);
+  useEffect(() => {
+    onDetectRef.current = handleBarcodeDetected;
+  }, [handleBarcodeDetected]);
 
   // Unlock mobile browser audio on first user interaction so camera scans play DO sound reliably
   useEffect(() => {
@@ -114,37 +132,6 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
       window.removeEventListener('keydown', unlock);
     };
   }, []);
-
-  // Discover available cameras
-  useEffect(() => {
-    if (
-      typeof window === 'undefined' ||
-      !window.isSecureContext ||
-      !navigator.mediaDevices?.getUserMedia
-    ) {
-      return;
-    }
-
-    let cancelled = false;
-    BrowserMultiFormatReader.listVideoInputDevices()
-      .then((videoDevices) => {
-        if (cancelled) return;
-        setDevices(videoDevices);
-        if (videoDevices.length > 0 && !selectedDeviceId) {
-          const rear = videoDevices.find((d) =>
-            /(back|rear|environment|后置|後置)/i.test(d.label)
-          );
-          setSelectedDeviceId((rear || videoDevices[videoDevices.length - 1]).deviceId);
-        }
-      })
-      .catch(() => {
-        // Handled when starting stream
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedDeviceId]);
 
   // Start / Stop ZXing continuous barcode scanner
   useEffect(() => {
@@ -164,6 +151,7 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
       return;
     }
 
+    const videoEl = videoRef.current;
     let cancelled = false;
     setCameraError(null);
     setTorchOn(false);
@@ -186,6 +174,16 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
       delayBetweenScanSuccess: 800,
     });
 
+    const stopVideoStream = () => {
+      controlsRef.current?.stop();
+      controlsRef.current = null;
+      const activeStream = videoEl.srcObject as MediaStream | null;
+      if (activeStream) {
+        activeStream.getTracks().forEach((t) => t.stop());
+        videoEl.srcObject = null;
+      }
+    };
+
     const startScanner = async () => {
       try {
         const constraints: MediaStreamConstraints = {
@@ -197,23 +195,38 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
 
         const controls = await reader.decodeFromConstraints(
           constraints,
-          videoRef.current!,
+          videoEl,
           (result) => {
             if (cancelled) return;
             if (result) {
-              handleBarcodeDetected(result.getText());
+              onDetectRef.current(result.getText());
             }
           }
         );
 
         if (cancelled) {
           controls.stop();
+          const activeStream = videoEl.srcObject as MediaStream | null;
+          activeStream?.getTracks().forEach((t) => t.stop());
+          videoEl.srcObject = null;
           return;
         }
         controlsRef.current = controls;
 
+        // Ensure mobile Chrome begins rendering frames immediately
+        videoEl.play().catch(() => {});
+
+        // Enumerate devices only after stream is active & permission granted
+        BrowserMultiFormatReader.listVideoInputDevices()
+          .then((videoDevices) => {
+            if (!cancelled) {
+              setDevices(videoDevices);
+            }
+          })
+          .catch(() => {});
+
         // Check torch capability on active stream track
-        const stream = videoRef.current?.srcObject as MediaStream | null;
+        const stream = videoEl.srcObject as MediaStream | null;
         const track = stream?.getVideoTracks()?.[0];
         if (track && typeof track.getCapabilities === 'function') {
           const caps = track.getCapabilities() as MediaTrackCapabilities & { torch?: boolean };
@@ -238,10 +251,9 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
 
     return () => {
       cancelled = true;
-      controlsRef.current?.stop();
-      controlsRef.current = null;
+      stopVideoStream();
     };
-  }, [cameraActive, selectedDeviceId, handleBarcodeDetected]);
+  }, [cameraActive, selectedDeviceId]);
 
   const toggleTorch = async () => {
     const stream = videoRef.current?.srcObject as MediaStream | null;
@@ -263,10 +275,25 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
     setSoundEnabled((prev) => {
       const next = !prev;
       if (next) {
-        playDoSuccessBeep();
+        if (soundMode === 'tts') speakDispatchCode('語音播報', true);
+        else playDoSuccessBeep();
       }
       return next;
     });
+  };
+
+  const handleSelectSoundMode = (mode: ScanSoundMode) => {
+    unlockAudioContext();
+    setSoundMode(mode);
+    setSoundEnabled(true);
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('hk_sorthub_sound_mode', mode);
+    }
+    if (mode === 'tts') {
+      speakDispatchCode('播報分撥代碼', true);
+    } else {
+      playDoSuccessBeep();
+    }
   };
 
   const handleManualSubmit = async (e: React.FormEvent) => {
@@ -280,7 +307,10 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
 
   const cycleCamera = () => {
     if (devices.length < 2) return;
-    const idx = devices.findIndex((d) => d.deviceId === selectedDeviceId);
+    const stream = videoRef.current?.srcObject as MediaStream | null;
+    const activeId =
+      selectedDeviceId || stream?.getVideoTracks()?.[0]?.getSettings()?.deviceId || '';
+    const idx = devices.findIndex((d) => d.deviceId === activeId);
     const nextIdx = (idx + 1) % devices.length;
     setSelectedDeviceId(devices[nextIdx].deviceId);
   };
@@ -433,6 +463,7 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
               <>
                 <video
                   ref={videoRef}
+                  autoPlay
                   muted
                   playsInline
                   className="w-full h-full object-cover"
@@ -509,7 +540,7 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
           </div>
 
           {/* Desktop Action Strip */}
-          <div className="hidden lg:flex items-center gap-3">
+          <div className="hidden lg:flex items-center gap-2.5">
             <button
               type="button"
               onClick={() => setManualSheetOpen(true)}
@@ -518,6 +549,35 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
               <Keyboard className="w-4 h-4" />
               手動輸入單號（條碼破損備援）
             </button>
+
+            <div
+              role="group"
+              aria-label="掃描成功提示方式"
+              className="min-h-[48px] p-1 bg-slate-900 border border-slate-700 rounded-xl inline-flex items-center gap-1 shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => handleSelectSoundMode('do')}
+                className={`min-h-[38px] px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  soundMode === 'do'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                DO 聲
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectSoundMode('tts')}
+                className={`min-h-[38px] px-3 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  soundMode === 'tts'
+                    ? 'bg-blue-600 text-white'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                讀出分撥代碼
+              </button>
+            </div>
 
             <button
               type="button"
@@ -601,21 +661,50 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
       </div>
 
       {/* Mobile Fixed Thumb-Zone Bar (<= 15% viewport height) */}
-      <div className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-slate-950/95 backdrop-blur-md border-t border-slate-800 px-4 py-3 flex items-center gap-3">
+      <div className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-slate-950/95 backdrop-blur-md border-t border-slate-800 px-3 py-2.5 flex items-center gap-2">
         <button
           type="button"
           onClick={() => setManualSheetOpen(true)}
-          className="flex-1 min-h-[48px] bg-blue-600 active:scale-[0.98] text-white font-medium text-sm rounded-xl inline-flex items-center justify-center gap-2 transition-transform cursor-pointer"
+          className="flex-1 min-w-0 min-h-[48px] px-3 bg-blue-600 active:scale-[0.98] text-white font-medium text-sm rounded-xl inline-flex items-center justify-center gap-1.5 transition-transform cursor-pointer whitespace-nowrap"
         >
-          <Keyboard className="w-5 h-5" />
-          手動輸入單號
+          <Keyboard className="w-4 h-4 shrink-0" />
+          <span className="truncate">手動輸入</span>
         </button>
+
+        <div
+          role="group"
+          aria-label="掃描成功提示方式"
+          className="min-h-[48px] p-1 bg-slate-900 border border-slate-700 rounded-xl inline-flex items-center gap-1 shrink-0"
+        >
+          <button
+            type="button"
+            onClick={() => handleSelectSoundMode('do')}
+            className={`min-h-[38px] px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              soundMode === 'do'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            DO 聲
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectSoundMode('tts')}
+            className={`min-h-[38px] px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              soundMode === 'tts'
+                ? 'bg-blue-600 text-white'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            讀代碼
+          </button>
+        </div>
 
         <button
           type="button"
           onClick={handleToggleSound}
           aria-label="切換音效"
-          className="min-w-[48px] min-h-[48px] px-3.5 bg-slate-900 border border-slate-700 text-slate-100 rounded-xl inline-flex items-center justify-center cursor-pointer"
+          className="min-w-[48px] min-h-[48px] px-3 bg-slate-900 border border-slate-700 text-slate-100 rounded-xl inline-flex items-center justify-center shrink-0 cursor-pointer"
         >
           {soundEnabled ? <Volume2 className="w-5 h-5 text-emerald-400" /> : <VolumeX className="w-5 h-5 text-slate-400" />}
         </button>
