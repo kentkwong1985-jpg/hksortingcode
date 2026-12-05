@@ -136,7 +136,11 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
   // Start / Stop ZXing continuous barcode scanner
   useEffect(() => {
     if (!cameraActive || !videoRef.current) {
-      controlsRef.current?.stop();
+      try {
+        controlsRef.current?.stop();
+      } catch {
+        // Ignore stop errors
+      }
       controlsRef.current = null;
       return;
     }
@@ -153,6 +157,7 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
 
     const videoEl = videoRef.current;
     let cancelled = false;
+    let acquiredStream: MediaStream | null = null;
     setCameraError(null);
     setTorchOn(false);
     setTorchSupported(false);
@@ -174,14 +179,34 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
       delayBetweenScanSuccess: 800,
     });
 
+    const releaseStream = () => {
+      const streams = new Set<MediaStream>();
+      if (acquiredStream) streams.add(acquiredStream);
+      const attached = videoEl.srcObject as MediaStream | null;
+      if (attached) streams.add(attached);
+
+      streams.forEach((s) => {
+        s.getTracks().forEach((t) => {
+          try {
+            t.stop();
+          } catch {
+            // Ignore track stop errors
+          }
+        });
+      });
+
+      acquiredStream = null;
+      videoEl.srcObject = null;
+    };
+
     const stopVideoStream = () => {
-      controlsRef.current?.stop();
-      controlsRef.current = null;
-      const activeStream = videoEl.srcObject as MediaStream | null;
-      if (activeStream) {
-        activeStream.getTracks().forEach((t) => t.stop());
-        videoEl.srcObject = null;
+      try {
+        controlsRef.current?.stop();
+      } catch {
+        // Ignore scanner stop errors
       }
+      controlsRef.current = null;
+      releaseStream();
     };
 
     const startScanner = async () => {
@@ -193,28 +218,67 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
             : { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
         };
 
-        const controls = await reader.decodeFromConstraints(
-          constraints,
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (cancelled) {
+          stream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {
+              // Ignore
+            }
+          });
+          return;
+        }
+
+        acquiredStream = stream;
+        videoEl.srcObject = stream;
+
+        await new Promise<void>((resolve) => {
+          if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+            resolve();
+            return;
+          }
+          const done = () => {
+            videoEl.removeEventListener('loadeddata', done);
+            videoEl.removeEventListener('canplay', done);
+            resolve();
+          };
+          videoEl.addEventListener('loadeddata', done);
+          videoEl.addEventListener('canplay', done);
+          videoEl.play().catch(() => {});
+          setTimeout(done, 1500);
+        });
+
+        await videoEl.play().catch(() => {});
+
+        if (cancelled) {
+          releaseStream();
+          return;
+        }
+
+        const controls = reader.scan(
           videoEl,
           (result) => {
             if (cancelled) return;
             if (result) {
               onDetectRef.current(result.getText());
             }
+          },
+          () => {
+            releaseStream();
           }
         );
 
         if (cancelled) {
-          controls.stop();
-          const activeStream = videoEl.srcObject as MediaStream | null;
-          activeStream?.getTracks().forEach((t) => t.stop());
-          videoEl.srcObject = null;
+          try {
+            controls.stop();
+          } catch {
+            // Ignore
+          }
+          releaseStream();
           return;
         }
         controlsRef.current = controls;
-
-        // Ensure mobile Chrome begins rendering frames immediately
-        videoEl.play().catch(() => {});
 
         // Enumerate devices only after stream is active & permission granted
         BrowserMultiFormatReader.listVideoInputDevices()
@@ -225,13 +289,16 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
           })
           .catch(() => {});
 
-        // Check torch capability on active stream track
-        const stream = videoEl.srcObject as MediaStream | null;
-        const track = stream?.getVideoTracks()?.[0];
-        if (track && typeof track.getCapabilities === 'function') {
-          const caps = track.getCapabilities() as MediaTrackCapabilities & { torch?: boolean };
-          if (caps.torch) {
-            setTorchSupported(true);
+        // Check torch capability on active live stream track
+        const track = stream.getVideoTracks()?.[0];
+        if (track && track.readyState === 'live' && typeof track.getCapabilities === 'function') {
+          try {
+            const caps = track.getCapabilities() as MediaTrackCapabilities & { torch?: boolean };
+            if (caps.torch) {
+              setTorchSupported(true);
+            }
+          } catch {
+            // Ignore capability read errors on unsupported devices
           }
         }
       } catch (err) {
@@ -258,7 +325,11 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
   const toggleTorch = async () => {
     const stream = videoRef.current?.srcObject as MediaStream | null;
     const track = stream?.getVideoTracks()?.[0];
-    if (!track) return;
+    if (!track || track.readyState !== 'live') {
+      setTorchSupported(false);
+      setTorchOn(false);
+      return;
+    }
     const next = !torchOn;
     try {
       await track.applyConstraints({
@@ -267,6 +338,7 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
       setTorchOn(next);
     } catch {
       setTorchSupported(false);
+      setTorchOn(false);
     }
   };
 
