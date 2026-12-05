@@ -109,21 +109,26 @@ function buildHkAddressQueries(rawAddress: string, city?: string, district?: str
   let cleaned = (rawAddress || '')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/[，、；]+/g, ', ')
+    .replace(/\bHong\s*kong\b/gi, 'Hong Kong')
     .replace(/\s+/g, ' ')
+    .replace(/[。．.\s]+$/g, '')
     .trim();
 
   cleaned = cleaned
     .replace(/(香港特别行政区|香港特別行政區)/g, '香港')
     .replace(/(香港\s*){2,}/g, '香港')
-    .replace(/((九龙|九龍|新界|香港岛|香港島)\s*){2,}/g, '$2')
-    .replace(/(([\u4e00-\u9fff]{2,4}[区區])\s*)\1+/g, '$1');
+    .replace(/((九龙|九龍|新界|香港岛|香港島)\s*){2,}/g, '$2 ')
+    .replace(/(新界|九龙|九龍|香港岛|香港島)\s*([\u4e00-\u9fff]{1,4}[区區])\s*\1\s*\2/g, '$1 $2')
+    .replace(/(([\u4e00-\u9fff]{2,4}[区區])\s*)\1+/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
 
   const queries: string[] = [];
 
   const withHk = (q: string) => {
     const t = q.trim().replace(/^[,.\s]+|[,.\s]+$/g, '');
     if (!t) return '';
-    if (/(hong kong|hk|香港)$/i.test(t)) return t;
+    if (/(hong\s*kong|\bhk\b|香港)$/i.test(t)) return t;
     return `${t}, Hong Kong`;
   };
 
@@ -136,7 +141,7 @@ function buildHkAddressQueries(rawAddress: string, city?: string, district?: str
     .replace(/\b(flat|rm|room|unit|suite|apt|floor|flr)\s*[a-z0-9/-]*\b/gi, ' ')
     .replace(/\b[0-9]{1,2}\s*\/\s*f\b/gi, ' ')
     .replace(/\b[a-z]?[0-9]{1,4}\s*室\b/gi, ' ')
-    .replace(/(地下|天台|閣樓|[0-9一二三四五六七八九十百]+[樓楼層层座]|[A-Za-z0-9]+室)/g, ' ')
+    .replace(/(地下|天台|閣樓|[0-9一二三四五六七八九十百]+[樓楼層层座]|[A-Za-z0-9-]+號?[鋪铺]|[A-Za-z0-9]+室)/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -150,6 +155,7 @@ function buildHkAddressQueries(rawAddress: string, city?: string, district?: str
     const longestEn = englishMatches.sort((a, b) => b.length - a.length)[0]
       .replace(/\b(flat|rm|room|unit|suite|floor)\s*[a-z0-9/-]*\b/gi, ' ')
       .replace(/\b[0-9]{1,2}\s*\/\s*f\b/gi, ' ')
+      .replace(/(\d+)(?!(?:st|nd|rd|th|f|fl)\b)([a-z]{3,})/gi, '$1 $2')
       .replace(/\s+/g, ' ')
       .trim();
     if (longestEn.length > 5) {

@@ -1,31 +1,59 @@
 import * as XLSX from 'xlsx';
 import { ParcelRecord, ParcelStatus, RawExcelParcelRow } from '../types/sortation';
-import { cleanHkAddressClient, normalizeTrackingNumber } from './geoMath';
+import {
+  cleanHkAddressClient,
+  extractHkCityAndDistrict,
+  normalizeTrackingNumber,
+} from './geoMath';
 
 const HEADER_ALIASES = {
-  trackingNumber: ['运单编号', '運單編號', '运单号', '運單號', 'tracking_number', 'trackingno', 'waybill'],
-  city: ['收件人城市', '城市', 'city'],
-  district: ['收件人区', '收件人區', '区域', '區域', 'district'],
-  address: ['收件人详细地址', '收件人詳細地址', '详细地址', '詳細地址', '地址', 'address'],
+  trackingNumber: [
+    '运单编号',
+    '運單編號',
+    '运单号',
+    '運單號',
+    'tracking_number',
+    'trackingno',
+    'waybill',
+  ],
+  city: ['收件人城市', '收件城市', '城市', 'city'],
+  district: ['收件人区', '收件人區', '收件区', '收件區', '区域', '區域', 'district'],
+  address: [
+    '收件人详细地址',
+    '收件人詳細地址',
+    '收件详细地址',
+    '收件詳細地址',
+    '详细地址',
+    '詳細地址',
+    '地址',
+    'address',
+  ],
 };
 
-function findHeaderKey(headers: string[], candidates: string[]): string | null {
-  const normalizedMap = new Map<string, string>();
-  headers.forEach((h) => normalizedMap.set(h.trim().toLowerCase(), h));
+function normalizeHeaderText(value: unknown): string {
+  return String(value ?? '')
+    .replace(/[\r\n\s]+/g, '')
+    .trim()
+    .toLowerCase();
+}
+
+function findHeaderIndex(headers: string[], candidates: string[]): number {
+  const normalizedHeaders = headers.map((h) => normalizeHeaderText(h));
 
   for (const c of candidates) {
-    const found = normalizedMap.get(c.toLowerCase());
-    if (found) return found;
+    const target = normalizeHeaderText(c);
+    const idx = normalizedHeaders.findIndex((h) => h === target);
+    if (idx !== -1) return idx;
   }
 
-  // Fuzzy substring fallback
-  for (const h of headers) {
-    const low = h.trim().toLowerCase();
-    if (candidates.some((c) => low.includes(c.toLowerCase()))) {
-      return h;
+  for (let i = 0; i < normalizedHeaders.length; i++) {
+    const h = normalizedHeaders[i];
+    if (!h) continue;
+    if (candidates.some((c) => h.includes(normalizeHeaderText(c)))) {
+      return i;
     }
   }
-  return null;
+  return -1;
 }
 
 export async function parseParcelExcel(file: File): Promise<{
@@ -41,33 +69,62 @@ export async function parseParcelExcel(file: File): Promise<{
   }
 
   const sheet = workbook.Sheets[firstSheetName];
-  const jsonRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
 
-  if (jsonRows.length === 0) {
+  if (matrix.length === 0) {
     throw new Error('工作表內沒有任何資料列');
   }
 
-  const headers = Object.keys(jsonRows[0]);
-  const trackingCol = findHeaderKey(headers, HEADER_ALIASES.trackingNumber);
-  const cityCol = findHeaderKey(headers, HEADER_ALIASES.city);
-  const districtCol = findHeaderKey(headers, HEADER_ALIASES.district);
-  const addressCol = findHeaderKey(headers, HEADER_ALIASES.address);
+  // Auto-detect header row within the first 6 rows in case of title/banner rows
+  let headerRowIdx = -1;
+  let headers: string[] = [];
+  let trackingIdx = -1;
+  let addressIdx = -1;
 
-  if (!trackingCol) {
-    throw new Error('找不到「运单编号」欄位，請確認 Excel 表頭格式');
+  const maxScanRows = Math.min(matrix.length, 6);
+  for (let r = 0; r < maxScanRows; r++) {
+    const candidateHeaders = (matrix[r] || []).map((cell) => String(cell ?? '').trim());
+    const tIdx = findHeaderIndex(candidateHeaders, HEADER_ALIASES.trackingNumber);
+    const aIdx = findHeaderIndex(candidateHeaders, HEADER_ALIASES.address);
+    if (tIdx !== -1 && aIdx !== -1) {
+      headerRowIdx = r;
+      headers = candidateHeaders;
+      trackingIdx = tIdx;
+      addressIdx = aIdx;
+      break;
+    }
   }
-  if (!addressCol) {
-    throw new Error('找不到「收件人详细地址」欄位，請確認 Excel 表頭格式');
+
+  if (headerRowIdx === -1) {
+    headers = (matrix[0] || []).map((cell) => String(cell ?? '').trim());
+    trackingIdx = findHeaderIndex(headers, HEADER_ALIASES.trackingNumber);
+    addressIdx = findHeaderIndex(headers, HEADER_ALIASES.address);
+    if (trackingIdx === -1) {
+      throw new Error('找不到「运单编号」欄位，請確認 Excel 表頭格式');
+    }
+    if (addressIdx === -1) {
+      throw new Error('找不到「收件详细地址」或「收件人详细地址」欄位，請確認 Excel 表頭格式');
+    }
+    headerRowIdx = 0;
   }
+
+  const cityIdx = findHeaderIndex(headers, HEADER_ALIASES.city);
+  const districtIdx = findHeaderIndex(headers, HEADER_ALIASES.district);
 
   const seen = new Set<string>();
   const rows: RawExcelParcelRow[] = [];
   let skippedCount = 0;
 
-  for (const row of jsonRows) {
-    const rawTracking = String(row[trackingCol] ?? '');
+  for (let r = headerRowIdx + 1; r < matrix.length; r++) {
+    const row = matrix[r];
+    if (!Array.isArray(row)) {
+      skippedCount++;
+      continue;
+    }
+
+    const rawTracking = String(row[trackingIdx] ?? '');
     const trackingNumber = normalizeTrackingNumber(rawTracking);
-    const rawAddress = String(row[addressCol] ?? '').trim();
+    const rawAddress = String(row[addressIdx] ?? '').trim();
 
     if (!trackingNumber || trackingNumber.length < 2 || !rawAddress) {
       skippedCount++;
@@ -80,8 +137,14 @@ export async function parseParcelExcel(file: File): Promise<{
     }
     seen.add(trackingNumber);
 
-    const city = cityCol ? String(row[cityCol] ?? '').trim().slice(0, 64) : '';
-    const district = districtCol ? String(row[districtCol] ?? '').trim().slice(0, 64) : '';
+    let city = cityIdx !== -1 ? String(row[cityIdx] ?? '').trim().slice(0, 64) : '';
+    let district = districtIdx !== -1 ? String(row[districtIdx] ?? '').trim().slice(0, 64) : '';
+
+    if (!city || !district) {
+      const extracted = extractHkCityAndDistrict(rawAddress);
+      if (!city) city = extracted.city;
+      if (!district) district = extracted.district;
+    }
 
     // PII fields (收件人姓名 / 收件人电话) are intentionally ignored and never persisted
     rows.push({
@@ -97,10 +160,10 @@ export async function parseParcelExcel(file: File): Promise<{
     rows,
     skippedCount,
     detectedColumns: {
-      trackingNumber: trackingCol,
-      city: cityCol,
-      district: districtCol,
-      address: addressCol,
+      trackingNumber: headers[trackingIdx] || null,
+      city: cityIdx !== -1 ? headers[cityIdx] : null,
+      district: districtIdx !== -1 ? headers[districtIdx] : null,
+      address: headers[addressIdx] || null,
     },
   };
 }

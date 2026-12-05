@@ -358,7 +358,7 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
               上傳宅配運單 Excel (.xlsx / .xls / .csv)
             </p>
             <p className="text-xs text-slate-500 mt-1">
-              自動識別「运单编号」、「收件人城市」、「收件人区」、「收件人详细地址」，自動略過收件人姓名與電話
+              支援「运单编号」搭配「收件详细地址」或「收件人详细地址」格式，自動提取香港行政區並略過收件人個資
             </p>
           </label>
 

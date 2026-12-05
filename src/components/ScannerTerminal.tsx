@@ -17,7 +17,7 @@ import {
 import { ParcelRecord, ScanLogRecord, ScanResultStatus } from '../types/sortation';
 import { scanParcelLocal } from '../services/localDbService';
 import { normalizeTrackingNumber } from '../utils/geoMath';
-import { playScanFeedback } from '../utils/sound';
+import { playDoSuccessBeep, playScanFeedback, unlockAudioContext } from '../utils/sound';
 
 interface ScannerTerminalProps {
   recentLogs: ScanLogRecord[];
@@ -102,8 +102,29 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
     [soundEnabled, onScanSuccess]
   );
 
+  // Unlock mobile browser audio on first user interaction so camera scans play DO sound reliably
+  useEffect(() => {
+    const unlock = () => unlockAudioContext();
+    window.addEventListener('pointerdown', unlock, { once: true, passive: true });
+    window.addEventListener('touchstart', unlock, { once: true, passive: true });
+    window.addEventListener('keydown', unlock, { once: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('touchstart', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
   // Discover available cameras
   useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !window.isSecureContext ||
+      !navigator.mediaDevices?.getUserMedia
+    ) {
+      return;
+    }
+
     let cancelled = false;
     BrowserMultiFormatReader.listVideoInputDevices()
       .then((videoDevices) => {
@@ -130,6 +151,16 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
     if (!cameraActive || !videoRef.current) {
       controlsRef.current?.stop();
       controlsRef.current = null;
+      return;
+    }
+
+    if (
+      typeof window !== 'undefined' &&
+      (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
+    ) {
+      setCameraError(
+        '手機瀏覽器安全限制：目前為非加密 HTTP 連線（例如 http://IP:3000），無法開啟鏡頭。請透過 HTTPS 網域連線，或先使用下方「手動輸入單號」。'
+      );
       return;
     }
 
@@ -227,9 +258,21 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
     }
   };
 
+  const handleToggleSound = () => {
+    unlockAudioContext();
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        playDoSuccessBeep();
+      }
+      return next;
+    });
+  };
+
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!manualInput.trim()) return;
+    unlockAudioContext();
     await handleBarcodeDetected(manualInput);
     setManualInput('');
     setManualSheetOpen(false);
@@ -478,7 +521,7 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
 
             <button
               type="button"
-              onClick={() => setSoundEnabled((s) => !s)}
+              onClick={handleToggleSound}
               className="min-h-[48px] px-4 py-2.5 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-100 rounded-xl text-sm font-medium inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
             >
               {soundEnabled ? <Volume2 className="w-4 h-4 text-emerald-400" /> : <VolumeX className="w-4 h-4 text-slate-400" />}
@@ -570,7 +613,7 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
 
         <button
           type="button"
-          onClick={() => setSoundEnabled((s) => !s)}
+          onClick={handleToggleSound}
           aria-label="切換音效"
           className="min-w-[48px] min-h-[48px] px-3.5 bg-slate-900 border border-slate-700 text-slate-100 rounded-xl inline-flex items-center justify-center cursor-pointer"
         >
