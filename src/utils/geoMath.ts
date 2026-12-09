@@ -56,21 +56,39 @@ export function isPointInPolygonShape(point: LatLng, shape: PolygonShape): boole
   return true;
 }
 
-export function findMatchingDispatchZone(
+export interface MatchedZoneDetail {
+  zone: DispatchZone;
+  polygon: PolygonShape;
+  description: string;
+}
+
+export function findMatchingDispatchZoneDetail(
   lat: number,
   lng: number,
   zones: DispatchZone[]
-): DispatchZone | null {
+): MatchedZoneDetail | null {
   const pt: LatLng = { lat, lng };
   for (const zone of zones) {
     if (!isPointInBoundingBox(lat, lng, zone.bbox)) continue;
     for (const shape of zone.polygons) {
       if (isPointInPolygonShape(pt, shape)) {
-        return zone;
+        return {
+          zone,
+          polygon: shape,
+          description: (shape.description || zone.description || '').trim(),
+        };
       }
     }
   }
   return null;
+}
+
+export function findMatchingDispatchZone(
+  lat: number,
+  lng: number,
+  zones: DispatchZone[]
+): DispatchZone | null {
+  return findMatchingDispatchZoneDetail(lat, lng, zones)?.zone || null;
 }
 
 export function normalizeTrackingNumber(raw: string): string {

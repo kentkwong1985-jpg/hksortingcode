@@ -20,6 +20,7 @@ export interface LatLng {
 export interface PolygonShape {
   outer: LatLng[];
   holes: Array<{ points: LatLng[] }>;
+  description?: string;
 }
 
 export interface BoundingBox {
@@ -33,6 +34,7 @@ export interface DispatchZone {
   id: string;
   code: string;
   name: string;
+  description?: string;
   sourceField: string;
   color: string;
   bbox: BoundingBox;
@@ -61,6 +63,7 @@ export interface ParcelRecord {
   geocodeExpiresAt: number | null;
   dispatchCode: string;
   zoneName: string;
+  zoneDescription?: string;
   status: ParcelStatus;
   scanCount: number;
   scannedAt?: number | null;

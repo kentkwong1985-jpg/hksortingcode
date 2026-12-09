@@ -91,6 +91,26 @@ function extractExtendedData(placemark: Element): Record<string, string> {
   return props;
 }
 
+function cleanKmlDescription(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n+/g, '\n')
+    .trim()
+    .slice(0, 500);
+}
+
 export async function parseKmlOrKmz(file: File): Promise<{
   features: ParsedKmlFeature[];
   availableFields: string[];
@@ -131,8 +151,9 @@ export async function parseKmlOrKmz(file: File): Promise<{
     const nameEl = Array.from(pm.children).find((c) => c.localName === 'name');
     const descEl = Array.from(pm.children).find((c) => c.localName === 'description');
     const name = (nameEl?.textContent || '').trim() || `Zone-${idx + 1}`;
-    const description = (descEl?.textContent || '').trim();
     const extended = extractExtendedData(pm);
+    const rawDesc = (descEl?.textContent || extended.description || '').trim();
+    const description = cleanKmlDescription(rawDesc);
 
     Object.keys(extended).forEach((k) => fieldSet.add(k));
 
@@ -140,7 +161,9 @@ export async function parseKmlOrKmz(file: File): Promise<{
     const polygons: PolygonShape[] = [];
     for (const polyEl of polygonEls) {
       const parsed = parsePolygonElement(polyEl);
-      if (parsed) polygons.push(parsed);
+      if (parsed) {
+        polygons.push(description ? { ...parsed, description } : parsed);
+      }
     }
 
     if (polygons.length > 0) {
@@ -172,10 +195,10 @@ export function mapFeaturesToDispatchZones(
   features: ParsedKmlFeature[],
   codeField: string
 ): DispatchZone[] {
-  // Merge multiple polygons sharing the same dispatch code
+  // Merge multiple polygons sharing the same dispatch code while preserving each polygon's description
   const grouped = new Map<
     string,
-    { code: string; name: string; polygons: PolygonShape[]; color: string }
+    { code: string; name: string; descriptions: string[]; polygons: PolygonShape[]; color: string }
   >();
 
   let colorIdx = 0;
@@ -185,10 +208,14 @@ export function mapFeaturesToDispatchZones(
     const existing = grouped.get(code);
     if (existing) {
       existing.polygons.push(...feat.polygons);
+      if (feat.description && !existing.descriptions.includes(feat.description)) {
+        existing.descriptions.push(feat.description);
+      }
     } else {
       grouped.set(code, {
         code,
         name: feat.name.slice(0, 120),
+        descriptions: feat.description ? [feat.description] : [],
         polygons: [...feat.polygons],
         color: ZONE_PALETTE[colorIdx++ % ZONE_PALETTE.length],
       });
@@ -206,6 +233,7 @@ export function mapFeaturesToDispatchZones(
       id: `${safeId}_${idx + 1}`,
       code: g.code,
       name: g.name,
+      description: g.descriptions.join(' · ').slice(0, 500),
       sourceField: codeField,
       color: g.color,
       bbox: computeBoundingBox(g.polygons),
@@ -223,36 +251,43 @@ export function buildSampleHongKongKml(): string {
     {
       code: 'KLN-KT01',
       name: '九龍城 / 啟德 / 黃大仙',
+      description: 'B1 幹線車隊 · 啟德跑道區及九龍城唐樓線',
       coords: '114.172,22.345 114.218,22.345 114.218,22.308 114.172,22.308 114.172,22.345',
     },
     {
       code: 'KLN-SSP02',
       name: '深水埗 / 荔枝角 / 油尖旺',
+      description: 'B2 西九龍線 · 旺角/尖沙咀商廈及長沙灣工廈',
       coords: '114.132,22.348 114.172,22.348 114.172,22.295 114.132,22.295 114.132,22.348',
     },
     {
       code: 'KLN-KTW03',
       name: '觀塘 / 將軍澳',
+      description: 'B3 東九龍線 · 觀塘工廈區及將軍澳新市鎮',
       coords: '114.218,22.340 114.285,22.340 114.285,22.285 114.218,22.285 114.218,22.340',
     },
     {
       code: 'NT-ST01',
       name: '沙田 / 馬鞍山 / 火炭',
+      description: 'N1 新界東線 · 沙田市中心、火炭及馬鞍山',
       coords: '114.165,22.435 114.250,22.435 114.250,22.362 114.165,22.362 114.165,22.435',
     },
     {
       code: 'NT-TP02',
       name: '大埔 / 粉嶺 / 上水',
+      description: 'N2 新界北線 · 大埔墟、太和及粉嶺上水',
       coords: '114.100,22.525 114.230,22.525 114.230,22.435 114.100,22.435 114.100,22.525',
     },
     {
       code: 'NT-TW03',
       name: '荃灣 / 葵青 / 屯門 / 元朗',
+      description: 'N3 新界西線 · 屯元天村屋及荃灣葵青區',
       coords: '113.940,22.470 114.165,22.470 114.165,22.348 113.940,22.348 113.940,22.470',
     },
     {
       code: 'HKI-CE01',
       name: '港島中西區 / 灣仔 / 東區',
+      description: 'H1 港島幹線 · 經西隧/東隧直派港島沿岸',
       coords: '114.120,22.295 114.260,22.295 114.260,22.240 114.120,22.240 114.120,22.295',
     },
   ];
@@ -262,6 +297,7 @@ export function buildSampleHongKongKml(): string {
       (z) => `
     <Placemark>
       <name>${z.name}</name>
+      <description>${z.description}</description>
       <ExtendedData>
         <Data name="dispatch_code"><value>${z.code}</value></Data>
       </ExtendedData>

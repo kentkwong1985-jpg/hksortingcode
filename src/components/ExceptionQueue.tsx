@@ -9,7 +9,7 @@ import {
 } from '../types/sortation';
 import { geocodeBatchAddresses } from '../services/geocodeClient';
 import { updateParcelResolutionLocal } from '../services/localDbService';
-import { findMatchingDispatchZone } from '../utils/geoMath';
+import { findMatchingDispatchZoneDetail } from '../utils/geoMath';
 import { HongKongMapPreview } from './HongKongMapPreview';
 
 interface ExceptionQueueProps {
@@ -80,10 +80,10 @@ export const ExceptionQueue: React.FC<ExceptionQueueProps> = ({
       }
 
       setPickedCoord({ lat: res.lat, lng: res.lng });
-      const matchedZone = findMatchingDispatchZone(res.lat, res.lng, zones);
-      if (matchedZone) {
-        setSelectedZoneCode(matchedZone.code);
-        setFeedback(`定位成功並自動命中分撥代碼 ${matchedZone.code}，請點擊「確認指派並同步」儲存。`);
+      const matched = findMatchingDispatchZoneDetail(res.lat, res.lng, zones);
+      if (matched) {
+        setSelectedZoneCode(matched.zone.code);
+        setFeedback(`定位成功並自動命中分撥代碼 ${matched.zone.code}，請點擊「確認指派並同步」儲存。`);
       } else {
         setFeedback(`已取得座標 (${res.lat.toFixed(5)}, ${res.lng.toFixed(5)})，但仍不在現有多邊形內，請手動指定分撥代碼。`);
       }
@@ -96,10 +96,10 @@ export const ExceptionQueue: React.FC<ExceptionQueueProps> = ({
 
   const handleMapPickCoordinate = (coord: LatLng) => {
     setPickedCoord(coord);
-    const matchedZone = findMatchingDispatchZone(coord.lat, coord.lng, zones);
-    if (matchedZone) {
-      setSelectedZoneCode(matchedZone.code);
-      setFeedback(`已選取座標 (${coord.lat.toFixed(5)}, ${coord.lng.toFixed(5)})，對應區域為 ${matchedZone.code}。`);
+    const matched = findMatchingDispatchZoneDetail(coord.lat, coord.lng, zones);
+    if (matched) {
+      setSelectedZoneCode(matched.zone.code);
+      setFeedback(`已選取座標 (${coord.lat.toFixed(5)}, ${coord.lng.toFixed(5)})，對應區域為 ${matched.zone.code}。`);
     } else {
       setFeedback(`已選取座標 (${coord.lat.toFixed(5)}, ${coord.lng.toFixed(5)})，請於右側下拉選單指定分撥代碼。`);
     }
@@ -110,6 +110,16 @@ export const ExceptionQueue: React.FC<ExceptionQueueProps> = ({
     setIsSaving(true);
     setFeedback(null);
     const zone = zones.find((z) => z.code === selectedZoneCode);
+    const coord = pickedCoord || (
+      selectedParcel.lat != null && selectedParcel.lng != null
+        ? { lat: selectedParcel.lat, lng: selectedParcel.lng }
+        : null
+    );
+    const matchedDetail = coord ? findMatchingDispatchZoneDetail(coord.lat, coord.lng, zones) : null;
+    const resolvedDescription =
+      (matchedDetail && matchedDetail.zone.code === selectedZoneCode ? matchedDetail.description : '') ||
+      zone?.description ||
+      '';
 
     try {
       await updateParcelResolutionLocal(selectedParcel.trackingNumber, {
@@ -126,6 +136,7 @@ export const ExceptionQueue: React.FC<ExceptionQueueProps> = ({
             : null,
         dispatchCode: selectedZoneCode,
         zoneName: zone?.name || '',
+        zoneDescription: resolvedDescription,
         status: 'MANUAL_RESOLVED',
       });
       setFeedback(`已儲存 ${selectedParcel.trackingNumber} -> ${selectedZoneCode}，現場掃描端已同步更新。`);

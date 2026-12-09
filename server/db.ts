@@ -20,6 +20,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     code TEXT NOT NULL,
     name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
     source_field TEXT NOT NULL,
     color TEXT NOT NULL,
     bbox_json TEXT NOT NULL,
@@ -39,6 +40,7 @@ db.exec(`
     geocode_expires_at INTEGER,
     dispatch_code TEXT NOT NULL,
     zone_name TEXT NOT NULL,
+    zone_description TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     scan_count INTEGER NOT NULL DEFAULT 0,
     scanned_at INTEGER,
@@ -62,16 +64,28 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_scan_logs_timestamp ON scan_logs(timestamp DESC);
 `);
 
+function ensureColumnExists(tableName: string, columnName: string, columnDef: string) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string }>;
+  if (!cols.some((c) => c.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef}`);
+  }
+}
+
+ensureColumnExists('dispatch_zones', 'description', "TEXT NOT NULL DEFAULT ''");
+ensureColumnExists('parcels', 'zone_description', "TEXT NOT NULL DEFAULT ''");
+
 export interface DbDispatchZone {
   id: string;
   code: string;
   name: string;
+  description: string;
   sourceField: string;
   color: string;
   bbox: { minLat: number; minLng: number; maxLat: number; maxLng: number };
   polygons: Array<{
     outer: Array<{ lat: number; lng: number }>;
     holes: Array<{ points: Array<{ lat: number; lng: number }> }>;
+    description?: string;
   }>;
   updatedAt: number;
 }
@@ -88,6 +102,7 @@ export interface DbParcel {
   geocodeExpiresAt: number | null;
   dispatchCode: string;
   zoneName: string;
+  zoneDescription: string;
   status: 'MATCHED' | 'EXCEPTION_GEOCODE' | 'EXCEPTION_OUT_OF_ZONE' | 'MANUAL_RESOLVED';
   scanCount: number;
   scannedAt: number | null;
@@ -116,6 +131,7 @@ function mapZoneRow(row: Record<string, unknown>): DbDispatchZone {
     id: String(row.id),
     code: String(row.code),
     name: String(row.name),
+    description: String(row.description || ''),
     sourceField: String(row.source_field),
     color: String(row.color),
     bbox: JSON.parse(String(row.bbox_json)),
@@ -124,7 +140,11 @@ function mapZoneRow(row: Record<string, unknown>): DbDispatchZone {
   };
 }
 
-function mapParcelRow(row: Record<string, unknown>): DbParcel {
+function mapParcelRow(row: Record<string, unknown>, zoneDescMap?: Map<string, string>): DbParcel {
+  const dispatchCode = String(row.dispatch_code || '');
+  const storedDesc = String(row.zone_description || '');
+  const resolvedDesc = storedDesc || (dispatchCode && zoneDescMap?.get(dispatchCode)) || '';
+
   return {
     trackingNumber: String(row.tracking_number),
     city: String(row.city || ''),
@@ -135,14 +155,28 @@ function mapParcelRow(row: Record<string, unknown>): DbParcel {
     geocodeProvider: (row.geocode_provider as DbParcel['geocodeProvider']) || 'none',
     geocodeConfidence: String(row.geocode_confidence || ''),
     geocodeExpiresAt: typeof row.geocode_expires_at === 'number' ? row.geocode_expires_at : null,
-    dispatchCode: String(row.dispatch_code || ''),
+    dispatchCode,
     zoneName: String(row.zone_name || ''),
+    zoneDescription: resolvedDesc,
     status: (row.status as DbParcel['status']) || 'EXCEPTION_GEOCODE',
     scanCount: Number(row.scan_count || 0),
     scannedAt: typeof row.scanned_at === 'number' ? row.scanned_at : null,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
+}
+
+function getZoneDescriptionMap(): Map<string, string> {
+  const map = new Map<string, string>();
+  const rows = db
+    .prepare('SELECT code, description FROM dispatch_zones')
+    .all() as Array<{ code?: string; description?: string }>;
+  for (const r of rows) {
+    if (r.code && r.description) {
+      map.set(String(r.code), String(r.description));
+    }
+  }
+  return map;
 }
 
 function mapScanLogRow(row: Record<string, unknown>): DbScanLog {
@@ -187,14 +221,15 @@ export function replaceAllDispatchZones(zones: Omit<DbDispatchZone, 'updatedAt'>
   try {
     db.exec('DELETE FROM dispatch_zones');
     const insertStmt = db.prepare(`
-      INSERT INTO dispatch_zones (id, code, name, source_field, color, bbox_json, polygons_json, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO dispatch_zones (id, code, name, description, source_field, color, bbox_json, polygons_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const z of zones) {
       insertStmt.run(
         z.id.slice(0, 128),
         z.code.slice(0, 64),
         z.name.slice(0, 120),
+        (z.description || '').slice(0, 500),
         z.sourceField.slice(0, 64),
         /^#[0-9a-fA-F]{6}$/.test(z.color) ? z.color : '#2563EB',
         JSON.stringify(z.bbox),
@@ -212,7 +247,8 @@ export function replaceAllDispatchZones(zones: Omit<DbDispatchZone, 'updatedAt'>
 
 export function upsertParcels(
   items: Array<
-    Omit<DbParcel, 'createdAt' | 'updatedAt' | 'scanCount' | 'scannedAt'> & {
+    Omit<DbParcel, 'createdAt' | 'updatedAt' | 'scanCount' | 'scannedAt' | 'zoneDescription'> & {
+      zoneDescription?: string;
       scanCount?: number;
       scannedAt?: number | null;
     }
@@ -225,8 +261,8 @@ export function upsertParcels(
       INSERT INTO parcels (
         tracking_number, city, district, cleaned_address,
         lat, lng, geocode_provider, geocode_confidence, geocode_expires_at,
-        dispatch_code, zone_name, status, scan_count, scanned_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        dispatch_code, zone_name, zone_description, status, scan_count, scanned_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(tracking_number) DO UPDATE SET
         city = excluded.city,
         district = excluded.district,
@@ -238,6 +274,7 @@ export function upsertParcels(
         geocode_expires_at = excluded.geocode_expires_at,
         dispatch_code = excluded.dispatch_code,
         zone_name = excluded.zone_name,
+        zone_description = excluded.zone_description,
         status = excluded.status,
         updated_at = excluded.updated_at
     `);
@@ -258,6 +295,7 @@ export function upsertParcels(
         typeof p.geocodeExpiresAt === 'number' ? p.geocodeExpiresAt : null,
         (p.dispatchCode || '').slice(0, 64),
         (p.zoneName || '').slice(0, 120),
+        (p.zoneDescription || '').slice(0, 500),
         p.status,
         typeof p.scanCount === 'number' ? Math.max(0, p.scanCount) : 0,
         typeof p.scannedAt === 'number' ? p.scannedAt : null,
@@ -288,6 +326,7 @@ export function updateParcelResolutionDb(
     geocodeExpiresAt: number | null;
     dispatchCode: string;
     zoneName: string;
+    zoneDescription?: string;
     status: DbParcel['status'];
   }
 ): DbParcel | null {
@@ -305,6 +344,7 @@ export function updateParcelResolutionDb(
       geocode_expires_at = ?,
       dispatch_code = ?,
       zone_name = ?,
+      zone_description = ?,
       status = ?,
       updated_at = ?
     WHERE tracking_number = ?
@@ -321,6 +361,7 @@ export function updateParcelResolutionDb(
     payload.geocodeExpiresAt,
     (payload.dispatchCode || '').slice(0, 64),
     (payload.zoneName || '').slice(0, 120),
+    (payload.zoneDescription || '').slice(0, 500),
     payload.status,
     now,
     id
@@ -329,7 +370,7 @@ export function updateParcelResolutionDb(
   const row = db
     .prepare('SELECT * FROM parcels WHERE tracking_number = ?')
     .get(id) as Record<string, unknown> | undefined;
-  return row ? mapParcelRow(row) : null;
+  return row ? mapParcelRow(row, getZoneDescriptionMap()) : null;
 }
 
 function buildParcelFilterClause(params: {
@@ -411,7 +452,8 @@ export function queryParcels(params: {
       `SELECT * FROM parcels ${whereSql} ORDER BY updated_at DESC LIMIT ?`
     )
     .all(...args, limitVal) as Record<string, unknown>[];
-  return rows.map(mapParcelRow);
+  const zoneDescMap = getZoneDescriptionMap();
+  return rows.map((r) => mapParcelRow(r, zoneDescMap));
 }
 
 export function exportParcels(params: {
@@ -423,7 +465,8 @@ export function exportParcels(params: {
   const rows = db
     .prepare(`SELECT * FROM parcels ${whereSql} ORDER BY updated_at DESC`)
     .all(...args) as Record<string, unknown>[];
-  return rows.map(mapParcelRow);
+  const zoneDescMap = getZoneDescriptionMap();
+  return rows.map((r) => mapParcelRow(r, zoneDescMap));
 }
 
 /**
@@ -453,7 +496,9 @@ export function scanParcelInDb(
       .prepare('SELECT * FROM parcels WHERE tracking_number = ?')
       .get(trackingNumber) as Record<string, unknown> | undefined;
 
-    let parcel: DbParcel | null = existingRow ? mapParcelRow(existingRow) : null;
+    let parcel: DbParcel | null = existingRow
+      ? mapParcelRow(existingRow, getZoneDescriptionMap())
+      : null;
     let resultStatus: DbScanLog['resultStatus'] = 'NOT_FOUND';
     let previousScanCount = 0;
 
@@ -528,6 +573,7 @@ export function getRecentSyncData(): {
 } {
   const cutoffMs = Date.now() - THREE_DAYS_MS;
   const zones = getAllDispatchZones();
+  const zoneDescMap = new Map(zones.map((z) => [z.code, z.description]));
 
   const parcelRows = db
     .prepare(
@@ -553,7 +599,7 @@ export function getRecentSyncData(): {
 
   return {
     zones,
-    parcels: parcelRows.map(mapParcelRow),
+    parcels: parcelRows.map((r) => mapParcelRow(r, zoneDescMap)),
     scanLogs: logRows.map(mapScanLogRow),
     cutoffMs,
   };

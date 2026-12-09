@@ -14,7 +14,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { ParcelRecord, ScanLogRecord, ScanResultStatus } from '../types/sortation';
+import { DispatchZone, ParcelRecord, ScanLogRecord, ScanResultStatus } from '../types/sortation';
 import { scanParcelLocal } from '../services/localDbService';
 import { normalizeTrackingNumber } from '../utils/geoMath';
 import {
@@ -27,6 +27,7 @@ import {
 
 interface ScannerTerminalProps {
   recentLogs: ScanLogRecord[];
+  zones?: DispatchZone[];
   recentParcelsCount?: number;
   onScanSuccess?: () => void;
 }
@@ -41,6 +42,7 @@ interface ActiveScanOutcome {
 
 export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
   recentLogs,
+  zones,
   recentParcelsCount,
   onScanSuccess,
 }) => {
@@ -404,6 +406,14 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
       );
     }
 
+    const resolvedDescription = outcome.parcel
+      ? (
+          outcome.parcel.zoneDescription ||
+          zones?.find((z) => z.code === outcome.parcel?.dispatchCode)?.description ||
+          ''
+        ).trim()
+      : '';
+
     if (outcome.resultStatus === 'SUCCESS' && outcome.parcel) {
       return (
         <div className="bg-emerald-950/90 border border-emerald-500/60 rounded-2xl p-6 space-y-4">
@@ -425,6 +435,11 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
             {outcome.parcel.zoneName && (
               <div className="mt-2 text-base sm:text-lg font-medium text-emerald-200">
                 {outcome.parcel.zoneName}
+              </div>
+            )}
+            {resolvedDescription && (
+              <div className="mt-2 text-sm text-emerald-100/95 whitespace-pre-line leading-relaxed bg-emerald-900/40 rounded-lg px-3 py-2">
+                {resolvedDescription}
               </div>
             )}
           </div>
@@ -461,6 +476,11 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
             {outcome.parcel.zoneName && (
               <div className="mt-2 text-base font-medium text-sky-200">
                 {outcome.parcel.zoneName}
+              </div>
+            )}
+            {resolvedDescription && (
+              <div className="mt-2 text-sm text-sky-100/95 whitespace-pre-line leading-relaxed bg-sky-900/40 rounded-lg px-3 py-2">
+                {resolvedDescription}
               </div>
             )}
           </div>

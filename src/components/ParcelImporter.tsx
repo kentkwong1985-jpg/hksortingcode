@@ -23,7 +23,7 @@ import {
   exportParcelsToExcel,
   parseParcelExcel,
 } from '../utils/excelParser';
-import { findMatchingDispatchZone } from '../utils/geoMath';
+import { findMatchingDispatchZoneDetail } from '../utils/geoMath';
 import { geocodeBatchAddresses } from '../services/geocodeClient';
 import {
   fetchParcelsForExport,
@@ -157,17 +157,19 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
           let status: ParcelStatus = 'EXCEPTION_GEOCODE';
           let dispatchCode = '';
           let zoneName = '';
+          let zoneDescription = '';
           let lat: number | null = null;
           let lng: number | null = null;
 
           if (geo && geo.ok && typeof geo.lat === 'number' && typeof geo.lng === 'number') {
             lat = geo.lat;
             lng = geo.lng;
-            const zone = findMatchingDispatchZone(lat, lng, zones);
-            if (zone) {
+            const matchedDetail = findMatchingDispatchZoneDetail(lat, lng, zones);
+            if (matchedDetail) {
               status = 'MATCHED';
-              dispatchCode = zone.code;
-              zoneName = zone.name;
+              dispatchCode = matchedDetail.zone.code;
+              zoneName = matchedDetail.zone.name;
+              zoneDescription = matchedDetail.description;
               matched++;
             } else {
               status = 'EXCEPTION_OUT_OF_ZONE';
@@ -190,6 +192,7 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
             geocodeExpiresAt: geo?.provider === 'google' ? Date.now() + GOOGLE_TTL_MS : null,
             dispatchCode,
             zoneName,
+            zoneDescription,
             status,
             scanCount: 0,
             scannedAt: null,

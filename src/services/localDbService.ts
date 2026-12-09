@@ -106,6 +106,7 @@ export async function updateParcelResolutionLocal(
     geocodeExpiresAt: number | null;
     dispatchCode: string;
     zoneName: string;
+    zoneDescription?: string;
     status: ParcelStatus;
   }
 ): Promise<ParcelRecord> {

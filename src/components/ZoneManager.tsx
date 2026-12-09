@@ -216,6 +216,7 @@ export const ZoneManager: React.FC<ZoneManagerProps> = ({ activeZones, onZonesSa
                   <th className="py-2.5 px-4">圖層色標</th>
                   <th className="py-2.5 px-4">分撥代碼</th>
                   <th className="py-2.5 px-4">區域名稱</th>
+                  <th className="py-2.5 px-4">描述 (&lt;description&gt;)</th>
                   <th className="py-2.5 px-4">來源欄位</th>
                   <th className="py-2.5 px-4 text-right">多邊形數</th>
                   <th className="py-2.5 px-4 text-right">頂點總數</th>
@@ -246,6 +247,9 @@ export const ZoneManager: React.FC<ZoneManagerProps> = ({ activeZones, onZonesSa
                         {zone.code}
                       </td>
                       <td className="py-2.5 px-4 text-slate-700">{zone.name}</td>
+                      <td className="py-2.5 px-4 text-xs text-slate-600 max-w-xs truncate" title={zone.description || ''}>
+                        {zone.description || '—'}
+                      </td>
                       <td className="py-2.5 px-4 font-mono-tabular text-xs text-slate-500">
                         {zone.sourceField}
                       </td>

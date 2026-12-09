@@ -257,6 +257,7 @@ function AppContent() {
       {mode === 'scanner' ? (
         <ScannerTerminal
           recentLogs={scanLogs}
+          zones={zones}
           recentParcelsCount={scannerRecentParcels.length}
           onScanSuccess={refreshAll}
         />
