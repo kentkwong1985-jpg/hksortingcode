@@ -17,6 +17,7 @@ import {
   upsertParcels,
 } from './server/db.ts';
 import type { DbDispatchZone, DbParcel } from './server/db.ts';
+import { buildHkAddressQueries } from './server/hkAddress.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -105,76 +106,60 @@ function getCache(key: string): CacheEntry | null {
   return entry;
 }
 
-function buildHkAddressQueries(rawAddress: string, city?: string, district?: string): string[] {
-  let cleaned = (rawAddress || '')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/[，、；]+/g, ', ')
-    .replace(/\bHong\s*kong\b/gi, 'Hong Kong')
-    .replace(/\s+/g, ' ')
-    .replace(/[。．.\s]+$/g, '')
-    .trim();
+const COARSE_MAPTILER_PLACE_TYPES = new Set([
+  'continental_marine',
+  'country',
+  'timezone',
+  'major_landform',
+  'region',
+  'subregion',
+  'county',
+  'joint_municipality',
+  'municipality',
+]);
 
-  cleaned = cleaned
-    .replace(/(香港特别行政区|香港特別行政區)/g, '香港')
-    .replace(/(香港\s*){2,}/g, '香港')
-    .replace(/((九龙|九龍|新界|香港岛|香港島)\s*){2,}/g, '$2 ')
-    .replace(/(新界|九龙|九龍|香港岛|香港島)\s*([\u4e00-\u9fff]{1,4}[区區])\s*\1\s*\2/g, '$1 $2')
-    .replace(/(([\u4e00-\u9fff]{2,4}[区區])\s*)\1+/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  const queries: string[] = [];
-
-  const withHk = (q: string) => {
-    const t = q.trim().replace(/^[,.\s]+|[,.\s]+$/g, '');
-    if (!t) return '';
-    if (/(hong\s*kong|\bhk\b|香港)$/i.test(t)) return t;
-    return `${t}, Hong Kong`;
-  };
-
-  if (cleaned) {
-    queries.push(withHk(cleaned));
+async function fetchMapTilerWithRetry(url: string): Promise<globalThis.Response> {
+  const res = await fetch(url);
+  if (res.status === 429) {
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    return fetch(url);
   }
-
-  const strippedUnit = cleaned
-    .replace(/^(香港|九龙|九龍|新界|香港岛|香港島)/g, '')
-    .replace(/\b(flat|rm|room|unit|suite|apt|floor|flr)\s*[a-z0-9/-]*\b/gi, ' ')
-    .replace(/\b[0-9]{1,2}\s*\/\s*f\b/gi, ' ')
-    .replace(/\b[a-z]?[0-9]{1,4}\s*室\b/gi, ' ')
-    .replace(/(地下|天台|閣樓|[0-9一二三四五六七八九十百]+[樓楼層层座]|[A-Za-z0-9-]+號?[鋪铺]|[A-Za-z0-9]+室)/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  if (strippedUnit && strippedUnit !== cleaned) {
-    const context = [district, city].filter(Boolean).join(' ');
-    queries.push(withHk(context && !strippedUnit.includes(district || '') ? `${strippedUnit}, ${context}` : strippedUnit));
-  }
-
-  const englishMatches = cleaned.match(/[A-Za-z0-9][A-Za-z0-9\s,.'-]{6,}/g);
-  if (englishMatches && englishMatches.length > 0) {
-    const longestEn = englishMatches.sort((a, b) => b.length - a.length)[0]
-      .replace(/\b(flat|rm|room|unit|suite|floor)\s*[a-z0-9/-]*\b/gi, ' ')
-      .replace(/\b[0-9]{1,2}\s*\/\s*f\b/gi, ' ')
-      .replace(/(\d+)(?!(?:st|nd|rd|th|f|fl)\b)([a-z]{3,})/gi, '$1 $2')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (longestEn.length > 5) {
-      queries.push(withHk(longestEn));
-    }
-  }
-
-  return Array.from(new Set(queries.filter(Boolean)));
+  return res;
 }
 
 async function geocodeWithMapTiler(
   query: string,
   apiKey: string
-): Promise<{ ok: boolean; lat?: number; lng?: number; confidence?: string; formattedAddress?: string; quotaExceeded?: boolean; error?: string }> {
-  const url = `https://api.maptiler.com/geocoding/${encodeURIComponent(query)}.json?key=${encodeURIComponent(apiKey)}&country=hk&language=zh-Hant,en&limit=1`;
-  const res = await fetch(url);
+): Promise<{
+  ok: boolean;
+  lat?: number;
+  lng?: number;
+  confidence?: string;
+  formattedAddress?: string;
+  quotaExceeded?: boolean;
+  authError?: boolean;
+  error?: string;
+}> {
+  const safeQuery = query.replace(/[;?#]+/g, ' ').replace(/\//g, ' ').replace(/\s+/g, ' ').trim();
+  if (!safeQuery) {
+    return { ok: false, error: 'Empty MapTiler query' };
+  }
+
+  const lang = /[\u4e00-\u9fff]/.test(safeQuery) ? 'zh-Hant,en' : 'en,zh-Hant';
+  const bboxParam = `${HK_BOUNDS.minLng},${HK_BOUNDS.minLat},${HK_BOUNDS.maxLng},${HK_BOUNDS.maxLat}`;
+  const url = `https://api.maptiler.com/geocoding/${encodeURIComponent(safeQuery)}.json?key=${encodeURIComponent(apiKey)}&country=hk&bbox=${bboxParam}&language=${lang}&limit=5`;
+
+  const res = await fetchMapTilerWithRetry(url);
 
   if (res.status === 429) {
     return { ok: false, quotaExceeded: true, error: 'MapTiler rate/quota limit reached (429)' };
+  }
+  if (res.status === 401 || res.status === 403) {
+    const bodyText = (await res.text().catch(() => '')).slice(0, 120);
+    const hint = bodyText.toLowerCase().includes('origin') || bodyText.toLowerCase().includes('referer')
+      ? 'Referer/Origin restricted'
+      : 'Invalid or restricted API key';
+    return { ok: false, authError: true, error: `MapTiler HTTP ${res.status} (${hint})` };
   }
   if (!res.ok) {
     return { ok: false, error: `MapTiler HTTP ${res.status}` };
@@ -184,35 +169,53 @@ async function geocodeWithMapTiler(
     features?: Array<{
       geometry?: { coordinates?: [number, number] };
       properties?: { place_name?: string; place_type?: string[] };
+      place_type?: string[];
       relevance?: number;
       place_name?: string;
     }>;
   };
 
-  const feature = data.features?.[0];
-  const coords = feature?.geometry?.coordinates;
-  if (!coords || coords.length < 2) {
+  const features = data.features || [];
+  if (features.length === 0) {
     return { ok: false, error: 'No MapTiler match' };
   }
 
-  const [lng, lat] = coords;
-  if (!isWithinHongKong(lat, lng)) {
-    return { ok: false, error: 'Result outside Hong Kong bounds' };
+  let rejectedCoarse = false;
+  let rejectedOutOfBounds = false;
+
+  for (const feature of features) {
+    const coords = feature?.geometry?.coordinates;
+    if (!coords || coords.length < 2) continue;
+
+    const [lng, lat] = coords;
+    if (!isWithinHongKong(lat, lng)) {
+      rejectedOutOfBounds = true;
+      continue;
+    }
+
+    const placeTypes = feature?.place_type || feature?.properties?.place_type || [];
+    if (placeTypes.length > 0 && placeTypes.every((t) => COARSE_MAPTILER_PLACE_TYPES.has(t))) {
+      rejectedCoarse = true;
+      continue;
+    }
+
+    const relevance = typeof feature?.relevance === 'number' ? feature.relevance : 0.8;
+    return {
+      ok: true,
+      lat,
+      lng,
+      confidence: `${Math.round(relevance * 100)}% (${placeTypes[0] || 'point'})`,
+      formattedAddress: feature?.place_name || feature?.properties?.place_name || safeQuery,
+    };
   }
 
-  const placeTypes = feature?.properties?.place_type || [];
-  if (placeTypes.length === 1 && (placeTypes[0] === 'country' || placeTypes[0] === 'region')) {
+  if (rejectedCoarse) {
     return { ok: false, error: 'MapTiler match too coarse' };
   }
-
-  const relevance = typeof feature?.relevance === 'number' ? feature.relevance : 0.8;
-  return {
-    ok: true,
-    lat,
-    lng,
-    confidence: `${Math.round(relevance * 100)}% (${placeTypes[0] || 'point'})`,
-    formattedAddress: feature?.place_name || feature?.properties?.place_name || query,
-  };
+  if (rejectedOutOfBounds) {
+    return { ok: false, error: 'Result outside Hong Kong bounds' };
+  }
+  return { ok: false, error: 'No MapTiler match' };
 }
 
 async function geocodeWithGoogleMaps(
@@ -328,8 +331,8 @@ async function resolveSingleAddress(
   enableFallback: boolean,
   keys: { maptiler?: string; google?: string }
 ): Promise<GeocodeResult> {
-  const queries = buildHkAddressQueries(item.address, item.city, item.district);
-  if (queries.length === 0) {
+  const primaryQueries = buildHkAddressQueries(item.address, item.city, item.district, primaryProvider);
+  if (primaryQueries.length === 0) {
     return {
       id: item.id,
       ok: false,
@@ -360,6 +363,11 @@ async function resolveSingleAddress(
       continue;
     }
 
+    const queries =
+      provider === primaryProvider
+        ? primaryQueries
+        : buildHkAddressQueries(item.address, item.city, item.district, provider);
+
     for (const q of queries) {
       const cacheKey = `${provider}:${q.toLowerCase()}`;
       const cached = getCache(cacheKey);
@@ -383,6 +391,11 @@ async function resolveSingleAddress(
       if (result.quotaExceeded) {
         quotaExceeded = true;
         lastError = result.error || 'Quota exceeded';
+        break;
+      }
+
+      if ('authError' in result && result.authError) {
+        lastError = result.error || 'Authentication error';
         break;
       }
 
@@ -418,7 +431,7 @@ async function resolveSingleAddress(
     lng: null,
     provider: 'none',
     confidence: 'FAILED',
-    formattedAddress: queries[0] || item.address,
+    formattedAddress: primaryQueries[0] || item.address,
     quotaExceeded,
     error: lastError,
   };
@@ -636,7 +649,8 @@ async function startServer() {
             : undefined),
       };
 
-      const results = await runWithConcurrency(queries, 4, (item) =>
+      const concurrency = provider === 'maptiler' ? 3 : 4;
+      const results = await runWithConcurrency(queries, concurrency, (item) =>
         resolveSingleAddress(item, provider, Boolean(enableFallback), keys)
       );
 

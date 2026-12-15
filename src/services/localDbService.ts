@@ -116,7 +116,7 @@ export async function updateParcelResolutionLocal(
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    throw new Error(`更新異常覆核失敗 (${res.status})`);
+    throw new Error(`更新運單分撥結果失敗 (${res.status})`);
   }
   const data = (await res.json()) as { parcel: ParcelRecord };
   return data.parcel;

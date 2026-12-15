@@ -23,6 +23,7 @@ interface HongKongMapPreviewProps {
   zones: DispatchZone[];
   markers?: MapPointMarker[];
   selectedZoneCode?: string | null;
+  focusPoint?: LatLng | null;
   onSelectZone?: (zone: DispatchZone) => void;
   onPickCoordinate?: (coord: LatLng) => void;
   heightClassName?: string;
@@ -102,6 +103,21 @@ function GoogleZonePolygons({
       }
     };
   }, [map, zones, selectedZoneCode, onSelectZone, onPickCoordinate]);
+
+  return null;
+}
+
+function GoogleMapFocusSync({ focusPoint }: { focusPoint?: LatLng | null }) {
+  const map = useMap();
+
+  useEffect(() => {
+    if (!map || !focusPoint) return;
+    map.panTo(focusPoint);
+    const currentZoom = map.getZoom();
+    if (typeof currentZoom !== 'number' || currentZoom < 14) {
+      map.setZoom(15);
+    }
+  }, [map, focusPoint?.lat, focusPoint?.lng]);
 
   return null;
 }
@@ -295,6 +311,7 @@ export const HongKongMapPreview: React.FC<HongKongMapPreviewProps> = ({
   zones,
   markers = [],
   selectedZoneCode,
+  focusPoint,
   onSelectZone,
   onPickCoordinate,
   heightClassName = 'h-[440px]',
@@ -375,6 +392,7 @@ export const HongKongMapPreview: React.FC<HongKongMapPreviewProps> = ({
                 onSelectZone={onSelectZone}
                 onPickCoordinate={onPickCoordinate}
               />
+              <GoogleMapFocusSync focusPoint={focusPoint} />
 
               {markers.map((m) => (
                 <AdvancedMarker

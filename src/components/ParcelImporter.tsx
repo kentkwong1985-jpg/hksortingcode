@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
   FileSpreadsheet,
+  Pencil,
   Play,
   Search,
   Upload,
@@ -29,6 +30,7 @@ import {
   fetchParcelsForExport,
   upsertParcelsBatchLocal,
 } from '../services/localDbService';
+import { ParcelEditModal } from './ParcelEditModal';
 
 export type ParcelStatusFilter =
   | 'ALL'
@@ -94,12 +96,23 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
       ? 'google'
       : 'maptiler'
   );
+  const [hasChosenProvider, setHasChosenProvider] = useState(false);
   const [enableFallback, setEnableFallback] = useState(true);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [progress, setProgress] = useState({ done: 0, total: 0, matched: 0, exceptions: 0 });
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [editingParcel, setEditingParcel] = useState<ParcelRecord | null>(null);
+
+  useEffect(() => {
+    if (hasChosenProvider) return;
+    if (providerStatus.maptilerConfigured) {
+      setPrimaryProvider('maptiler');
+    } else if (providerStatus.googleConfigured) {
+      setPrimaryProvider('google');
+    }
+  }, [providerStatus.maptilerConfigured, providerStatus.googleConfigured, hasChosenProvider]);
 
   const handleExcelSelect = async (file: File) => {
     setErrorMsg(null);
@@ -135,6 +148,9 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
 
     const CHUNK_SIZE = 25;
     const processedRecords: ParcelRecord[] = [];
+    let geocodeFailed = 0;
+    let outOfZone = 0;
+    const errorCounts = new Map<string, number>();
 
     try {
       for (let i = 0; i < stagedRows.length; i += CHUNK_SIZE) {
@@ -174,10 +190,14 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
             } else {
               status = 'EXCEPTION_OUT_OF_ZONE';
               exceptions++;
+              outOfZone++;
             }
           } else {
             status = 'EXCEPTION_GEOCODE';
             exceptions++;
+            geocodeFailed++;
+            const reason = geo?.error || 'Address not found';
+            errorCounts.set(reason, (errorCounts.get(reason) || 0) + 1);
           }
 
           processedRecords.push({
@@ -206,8 +226,19 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
 
       await upsertParcelsBatchLocal(processedRecords);
       setStagedRows(null);
+
+      const topError = Array.from(errorCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
+      const detailParts: string[] = [];
+      if (geocodeFailed > 0) {
+        detailParts.push(`無法定位 ${geocodeFailed} 筆${topError ? `（主因：${topError}）` : ''}`);
+      }
+      if (outOfZone > 0) {
+        detailParts.push(`區外座標 ${outOfZone} 筆（座標不在 KML 多邊形內）`);
+      }
+      const detailSuffix = detailParts.length > 0 ? ` [${detailParts.join('；')}]` : '';
+
       setStatusMsg(
-        `批次計算完成並已寫入本地 SQLite 資料庫：共處理 ${total} 筆宅配運單，成功分撥 ${matched} 筆，異常待覆核 ${exceptions} 筆（所有掃描端已同步近 3 天活躍資料）。`
+        `批次計算完成並已寫入本地 SQLite 資料庫：共處理 ${total} 筆宅配運單，成功分撥 ${matched} 筆，異常待覆核 ${exceptions} 筆${detailSuffix}。`
       );
       onRefresh();
     } catch (err) {
@@ -239,17 +270,24 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
     }
   };
 
-  const renderStatusText = (status: ParcelStatus) => {
-    if (status === 'MATCHED') {
+  const renderStatusText = (p: ParcelRecord) => {
+    if (p.status === 'MATCHED') {
       return <span className="text-emerald-700 font-medium">已匹配</span>;
     }
-    if (status === 'MANUAL_RESOLVED') {
+    if (p.status === 'MANUAL_RESOLVED') {
       return <span className="text-blue-700 font-medium">已人工覆核</span>;
     }
-    if (status === 'EXCEPTION_OUT_OF_ZONE') {
+    if (p.status === 'EXCEPTION_OUT_OF_ZONE') {
       return <span className="text-amber-700 font-medium">異常 · 區外座標</span>;
     }
-    return <span className="text-rose-700 font-medium">異常 · 無法定位</span>;
+    return (
+      <span
+        className="text-rose-700 font-medium"
+        title={p.geocodeConfidence || 'FAILED'}
+      >
+        異常 · 無法定位{p.geocodeConfidence ? ` (${p.geocodeConfidence})` : ''}
+      </span>
+    );
   };
 
   return (
@@ -377,7 +415,10 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
               <div className="grid grid-cols-2 gap-2 p-1 bg-slate-200/80 rounded-lg">
                 <button
                   type="button"
-                  onClick={() => setPrimaryProvider('maptiler')}
+                  onClick={() => {
+                    setHasChosenProvider(true);
+                    setPrimaryProvider('maptiler');
+                  }}
                   className={`px-3 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                     primaryProvider === 'maptiler'
                       ? 'bg-white text-slate-900 shadow-sm'
@@ -388,7 +429,10 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPrimaryProvider('google')}
+                  onClick={() => {
+                    setHasChosenProvider(true);
+                    setPrimaryProvider('google');
+                  }}
                   className={`px-3 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
                     primaryProvider === 'google'
                       ? 'bg-white text-slate-900 shadow-sm'
@@ -574,6 +618,7 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
                   <th className="py-2.5 px-4">引擎</th>
                   <th className="py-2.5 px-4 text-right">掃描次數</th>
                   <th className="py-2.5 px-4 text-right">最新掃描時間</th>
+                  <th className="py-2.5 px-4 text-right">操作</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
@@ -586,7 +631,7 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
                       {p.dispatchCode || '—'}
                     </td>
                     <td className="py-2.5 px-4 whitespace-nowrap">
-                      {renderStatusText(p.status)}
+                      {renderStatusText(p)}
                     </td>
                     <td className="py-2.5 px-4 text-slate-600 whitespace-nowrap">
                       {p.district || p.city || '—'}
@@ -603,6 +648,16 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
                     <td className="py-2.5 px-4 text-right font-mono-tabular text-slate-500 whitespace-nowrap">
                       {formatScanTimestamp(p.scannedAt)}
                     </td>
+                    <td className="py-2.5 px-4 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => setEditingParcel(p)}
+                        className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 hover:text-slate-900 rounded-md inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        修改
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -610,6 +665,23 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
           </div>
         )}
       </div>
+
+      {editingParcel && (
+        <ParcelEditModal
+          parcel={editingParcel}
+          zones={zones}
+          providerStatus={providerStatus}
+          onClose={() => setEditingParcel(null)}
+          onSaved={(updated) => {
+            setEditingParcel(null);
+            setErrorMsg(null);
+            setStatusMsg(
+              `已更新運單 ${updated.trackingNumber} 的分撥代碼為 ${updated.dispatchCode}，現場掃描端已即時同步。`
+            );
+            onRefresh();
+          }}
+        />
+      )}
     </div>
   );
 };
