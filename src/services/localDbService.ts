@@ -1,4 +1,5 @@
 import {
+  AppSettings,
   DataScope,
   DispatchZone,
   GeocodeProvider,
@@ -14,14 +15,42 @@ export interface RecentSyncPayload {
   parcels: ParcelRecord[];
   scanLogs: ScanLogRecord[];
   cutoffMs: number;
+  syncDays: number;
 }
 
 export async function fetchRecentSyncData(): Promise<RecentSyncPayload> {
   const res = await fetch('/api/sync/recent');
   if (!res.ok) {
-    throw new Error(`同步近 3 天資料失敗 (${res.status})`);
+    throw new Error(`同步近期資料失敗 (${res.status})`);
   }
   return (await res.json()) as RecentSyncPayload;
+}
+
+export async function fetchAppSettings(): Promise<AppSettings> {
+  const res = await fetch('/api/settings');
+  if (!res.ok) {
+    throw new Error(`讀取系統設定失敗 (${res.status})`);
+  }
+  return (await res.json()) as AppSettings;
+}
+
+export async function updateAppSettings(payload: AppSettings): Promise<AppSettings> {
+  const res = await fetch('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const errBody = (await res.json()) as { error?: string };
+      if (errBody.error) detail = `：${errBody.error}`;
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(`儲存系統設定失敗 (${res.status})${detail}`);
+  }
+  return (await res.json()) as AppSettings;
 }
 
 export async function fetchAdminParcels(params: {
@@ -151,12 +180,23 @@ export function subscribeLocalSyncEvents(handlers: {
   onZonesUpdated: () => void;
   onParcelsUpdated: () => void;
   onScanRecorded: (payload: { log: ScanLogRecord; parcel: ParcelRecord | null }) => void;
+  onSettingsUpdated?: (payload: { syncDays: number }) => void;
   onConnectionError?: () => void;
 }): () => void {
   const es = new EventSource('/api/events');
 
   es.addEventListener('zones_updated', () => handlers.onZonesUpdated());
   es.addEventListener('parcels_updated', () => handlers.onParcelsUpdated());
+  es.addEventListener('settings_updated', (e) => {
+    try {
+      const data = JSON.parse((e as MessageEvent).data) as { syncDays?: number };
+      if (typeof data.syncDays === 'number') {
+        handlers.onSettingsUpdated?.({ syncDays: data.syncDays });
+      }
+    } catch {
+      // ignore malformed payload
+    }
+  });
   es.addEventListener('scan_recorded', (e) => {
     try {
       const data = JSON.parse((e as MessageEvent).data) as {

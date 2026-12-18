@@ -1,8 +1,13 @@
 import fs from 'fs';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeHkBuildingCacheKey } from './hkAddress.ts';
 
-export const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+export const DAY_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_SYNC_DAYS = 7;
+export const MIN_SYNC_DAYS = 1;
+export const MAX_SYNC_DAYS = 365;
+export const GOOGLE_GEOCODE_TTL_MS = 29 * 24 * 60 * 60 * 1000;
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'sortation.db');
@@ -62,6 +67,26 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_scan_logs_timestamp ON scan_logs(timestamp DESC);
+
+  CREATE TABLE IF NOT EXISTS geocode_cache (
+    cache_key TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    query_text TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    confidence TEXT NOT NULL,
+    formatted_address TEXT NOT NULL,
+    expires_at INTEGER,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_geocode_cache_expires ON geocode_cache(expires_at);
+
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
 `);
 
 function ensureColumnExists(tableName: string, columnName: string, columnDef: string) {
@@ -73,6 +98,35 @@ function ensureColumnExists(tableName: string, columnName: string, columnDef: st
 
 ensureColumnExists('dispatch_zones', 'description', "TEXT NOT NULL DEFAULT ''");
 ensureColumnExists('parcels', 'zone_description', "TEXT NOT NULL DEFAULT ''");
+
+const SYNC_DAYS_SETTING_KEY = 'scanner_sync_days';
+
+export function getSyncDays(): number {
+  const row = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(SYNC_DAYS_SETTING_KEY) as { value?: string } | undefined;
+  if (!row || typeof row.value !== 'string') {
+    return DEFAULT_SYNC_DAYS;
+  }
+  const parsed = Number.parseInt(row.value, 10);
+  if (!Number.isFinite(parsed) || parsed < MIN_SYNC_DAYS || parsed > MAX_SYNC_DAYS) {
+    return DEFAULT_SYNC_DAYS;
+  }
+  return parsed;
+}
+
+export function setSyncDays(days: number): number {
+  const normalized = Math.min(MAX_SYNC_DAYS, Math.max(MIN_SYNC_DAYS, Math.round(days)));
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO app_settings (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value = excluded.value,
+      updated_at = excluded.updated_at
+  `).run(SYNC_DAYS_SETTING_KEY, String(normalized), now);
+  return normalized;
+}
 
 export interface DbDispatchZone {
   id: string;
@@ -190,6 +244,18 @@ function mapScanLogRow(row: Record<string, unknown>): DbScanLog {
   };
 }
 
+export interface DbGeocodeCacheEntry {
+  cacheKey: string;
+  provider: 'maptiler' | 'google' | 'manual';
+  queryText: string;
+  lat: number;
+  lng: number;
+  confidence: string;
+  formattedAddress: string;
+  expiresAt: number | null;
+  updatedAt: number;
+}
+
 /**
  * Purges expired Google Maps raw lat/lng cache (>30 days) per ToS while permanently keeping dispatch codes and scan records.
  */
@@ -203,10 +269,163 @@ export function purgeExpiredGoogleCoordinates(): number {
       AND geocode_expires_at < ?
   `);
   const info = stmt.run(now);
+  db.prepare(`
+    DELETE FROM geocode_cache
+    WHERE expires_at IS NOT NULL
+      AND expires_at < ?
+  `).run(now);
   return Number(info.changes || 0);
 }
 
 purgeExpiredGoogleCoordinates();
+
+export function getCachedGeocodeEntry(cacheKeys: string[]): DbGeocodeCacheEntry | null {
+  if (!cacheKeys.length) return null;
+  const now = Date.now();
+  const stmt = db.prepare(`
+    SELECT cache_key, provider, query_text, lat, lng, confidence, formatted_address, expires_at, updated_at
+    FROM geocode_cache
+    WHERE cache_key = ?
+      AND (expires_at IS NULL OR expires_at > ?)
+  `);
+
+  for (const key of cacheKeys) {
+    if (!key) continue;
+    const row = stmt.get(key, now) as Record<string, unknown> | undefined;
+    if (row && typeof row.lat === 'number' && typeof row.lng === 'number') {
+      return {
+        cacheKey: String(row.cache_key),
+        provider: (row.provider as DbGeocodeCacheEntry['provider']) || 'google',
+        queryText: String(row.query_text || ''),
+        lat: row.lat,
+        lng: row.lng,
+        confidence: String(row.confidence || 'CACHED'),
+        formattedAddress: String(row.formatted_address || ''),
+        expiresAt: typeof row.expires_at === 'number' ? row.expires_at : null,
+        updatedAt: Number(row.updated_at || now),
+      };
+    }
+  }
+
+  return null;
+}
+
+export function saveGeocodeCacheEntries(
+  entries: Array<{
+    cacheKey: string;
+    provider: 'maptiler' | 'google' | 'manual';
+    queryText: string;
+    lat: number;
+    lng: number;
+    confidence: string;
+    formattedAddress: string;
+    expiresAt: number | null;
+  }>
+): void {
+  if (!entries.length) return;
+  const now = Date.now();
+  const stmt = db.prepare(`
+    INSERT INTO geocode_cache (
+      cache_key, provider, query_text, lat, lng, confidence, formatted_address, expires_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(cache_key) DO UPDATE SET
+      provider = excluded.provider,
+      query_text = excluded.query_text,
+      lat = excluded.lat,
+      lng = excluded.lng,
+      confidence = excluded.confidence,
+      formatted_address = excluded.formatted_address,
+      expires_at = excluded.expires_at,
+      updated_at = excluded.updated_at
+  `);
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const e of entries) {
+      if (!e.cacheKey) continue;
+      stmt.run(
+        e.cacheKey.slice(0, 300),
+        e.provider,
+        (e.queryText || '').slice(0, 300),
+        e.lat,
+        e.lng,
+        (e.confidence || 'GEOCODED').slice(0, 64),
+        (e.formattedAddress || '').slice(0, 300),
+        typeof e.expiresAt === 'number' ? e.expiresAt : null,
+        now
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    console.error('Failed to persist geocode cache entries:', err);
+  }
+}
+
+function seedGeocodeCacheFromExistingParcels(): void {
+  const now = Date.now();
+  const rows = db
+    .prepare(
+      `
+      SELECT city, district, cleaned_address, lat, lng, geocode_provider, geocode_confidence, geocode_expires_at, updated_at
+      FROM parcels
+      WHERE lat IS NOT NULL
+        AND lng IS NOT NULL
+        AND geocode_provider IN ('google', 'maptiler', 'manual')
+        AND (geocode_expires_at IS NULL OR geocode_expires_at > ?)
+      ORDER BY CASE WHEN geocode_provider = 'manual' THEN 0 ELSE 1 END, updated_at DESC
+      LIMIT 10000
+    `
+    )
+    .all(now) as Array<Record<string, unknown>>;
+
+  if (rows.length === 0) return;
+
+  const insertStmt = db.prepare(`
+    INSERT OR IGNORE INTO geocode_cache (
+      cache_key, provider, query_text, lat, lng, confidence, formatted_address, expires_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const r of rows) {
+      const cleaned = String(r.cleaned_address || '');
+      const city = String(r.city || '');
+      const district = String(r.district || '');
+      const provider = String(r.geocode_provider) as 'google' | 'maptiler' | 'manual';
+      const lat = r.lat as number;
+      const lng = r.lng as number;
+      const buildingKey = normalizeHkBuildingCacheKey(cleaned, city, district);
+      if (!buildingKey) continue;
+
+      const expiresAt =
+        typeof r.geocode_expires_at === 'number'
+          ? r.geocode_expires_at
+          : provider === 'google'
+          ? now + GOOGLE_GEOCODE_TTL_MS
+          : null;
+
+      insertStmt.run(
+        `addr:${provider}:${buildingKey}`.slice(0, 300),
+        provider,
+        cleaned.slice(0, 300),
+        lat,
+        lng,
+        String(r.geocode_confidence || 'CACHED').slice(0, 64),
+        cleaned.slice(0, 300),
+        expiresAt,
+        Number(r.updated_at || now)
+      );
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    console.error('Seed geocode cache error:', err);
+  }
+}
+
+seedGeocodeCacheFromExistingParcels();
 
 export function getAllDispatchZones(): DbDispatchZone[] {
   const rows = db
@@ -370,19 +589,48 @@ export function updateParcelResolutionDb(
   const row = db
     .prepare('SELECT * FROM parcels WHERE tracking_number = ?')
     .get(id) as Record<string, unknown> | undefined;
+
+  if (
+    payload.geocodeProvider === 'manual' &&
+    typeof payload.lat === 'number' &&
+    typeof payload.lng === 'number'
+  ) {
+    const buildingKey = normalizeHkBuildingCacheKey(
+      payload.cleanedAddress,
+      payload.city,
+      payload.district
+    );
+    if (buildingKey) {
+      saveGeocodeCacheEntries([
+        {
+          cacheKey: `addr:manual:${buildingKey}`,
+          provider: 'manual',
+          queryText: payload.cleanedAddress,
+          lat: payload.lat,
+          lng: payload.lng,
+          confidence: 'MANUAL_RESOLVED',
+          formattedAddress: payload.cleanedAddress,
+          expiresAt: null,
+        },
+      ]);
+    }
+  }
+
   return row ? mapParcelRow(row, getZoneDescriptionMap()) : null;
 }
 
+export type ParcelScope = 'recent' | 'all' | '3d';
+
 function buildParcelFilterClause(params: {
-  scope?: '3d' | 'all';
+  scope?: ParcelScope;
   status?: string;
   search?: string;
 }): { whereSql: string; args: Array<string | number> } {
   const clauses: string[] = [];
   const args: Array<string | number> = [];
 
-  if (params.scope === '3d') {
-    const cutoff = Date.now() - THREE_DAYS_MS;
+  if (params.scope === 'recent' || params.scope === '3d') {
+    const cutoff = Date.now() - getSyncDays() * DAY_MS;
     clauses.push('(updated_at >= ? OR created_at >= ? OR (scanned_at IS NOT NULL AND scanned_at >= ?))');
     args.push(cutoff, cutoff, cutoff);
   }
@@ -415,7 +663,7 @@ function buildParcelFilterClause(params: {
   };
 }
 
-export function getParcelStats(scope: '3d' | 'all' = 'all'): ParcelStats {
+export function getParcelStats(scope: ParcelScope = 'all'): ParcelStats {
   const { whereSql, args } = buildParcelFilterClause({ scope });
   const row = db
     .prepare(
@@ -440,7 +688,7 @@ export function getParcelStats(scope: '3d' | 'all' = 'all'): ParcelStats {
 }
 
 export function queryParcels(params: {
-  scope?: '3d' | 'all';
+  scope?: ParcelScope;
   status?: string;
   search?: string;
   limit?: number;
@@ -457,7 +705,7 @@ export function queryParcels(params: {
 }
 
 export function exportParcels(params: {
-  scope?: '3d' | 'all';
+  scope?: ParcelScope;
   status?: string;
   search?: string;
 }): DbParcel[] {
@@ -570,8 +818,10 @@ export function getRecentSyncData(): {
   parcels: DbParcel[];
   scanLogs: DbScanLog[];
   cutoffMs: number;
+  syncDays: number;
 } {
-  const cutoffMs = Date.now() - THREE_DAYS_MS;
+  const syncDays = getSyncDays();
+  const cutoffMs = Date.now() - syncDays * DAY_MS;
   const zones = getAllDispatchZones();
   const zoneDescMap = new Map(zones.map((z) => [z.code, z.description]));
 
@@ -602,5 +852,6 @@ export function getRecentSyncData(): {
     parcels: parcelRows.map((r) => mapParcelRow(r, zoneDescMap)),
     scanLogs: logRows.map(mapScanLogRow),
     cutoffMs,
+    syncDays,
   };
 }

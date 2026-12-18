@@ -3,6 +3,7 @@ import {
   fetchAdminParcels,
   fetchRecentSyncData,
   subscribeLocalSyncEvents,
+  updateAppSettings,
 } from './services/localDbService';
 import { fetchProviderStatus } from './services/geocodeClient';
 import {
@@ -32,7 +33,8 @@ function AppContent() {
   const [scannerRecentParcels, setScannerRecentParcels] = useState<ParcelRecord[]>([]);
   const [scanLogs, setScanLogs] = useState<ScanLogRecord[]>([]);
 
-  const [adminScope, setAdminScope] = useState<DataScope>('3d');
+  const [adminScope, setAdminScope] = useState<DataScope>('recent');
+  const [syncDays, setSyncDays] = useState<number>(7);
   const [statusFilter, setStatusFilter] = useState<ParcelStatusFilter>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
   const [adminParcels, setAdminParcels] = useState<ParcelRecord[]>([]);
@@ -61,6 +63,9 @@ function AppContent() {
       setZones(recent.zones);
       setScannerRecentParcels(recent.parcels);
       setScanLogs(recent.scanLogs);
+      if (typeof recent.syncDays === 'number' && Number.isFinite(recent.syncDays)) {
+        setSyncDays(recent.syncDays);
+      }
       setSyncError(null);
     } catch (err) {
       setSyncError(err instanceof Error ? err.message : '無法連線至本地資料庫');
@@ -126,6 +131,11 @@ function AppContent() {
         setSseConnected(true);
         refreshAll();
       },
+      onSettingsUpdated: ({ syncDays: nextDays }) => {
+        setSseConnected(true);
+        setSyncDays(nextDays);
+        refreshAll();
+      },
       onConnectionError: () => {
         setSseConnected(false);
       },
@@ -133,6 +143,15 @@ function AppContent() {
 
     return unsubscribe;
   }, [refreshAll]);
+
+  const handleSaveSyncDays = useCallback(
+    async (nextDays: number) => {
+      const saved = await updateAppSettings({ syncDays: nextDays });
+      setSyncDays(saved.syncDays);
+      await refreshAll();
+    },
+    [refreshAll]
+  );
 
   const navigateTo = (targetMode: AppMode, tab?: AdminTab) => {
     setMode(targetMode);
@@ -230,6 +249,19 @@ function AppContent() {
           >
             KML/KMZ 圖層
           </button>
+          <button
+            type="button"
+            onClick={() => navigateTo('admin', 'settings')}
+            className={`py-1 whitespace-nowrap shrink-0 cursor-pointer border-b-2 transition-colors ${
+              mode === 'admin' && adminTab === 'settings'
+                ? 'border-blue-600 text-slate-900'
+                : mode === 'scanner'
+                ? 'border-transparent text-slate-300 hover:text-white'
+                : 'border-transparent text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            系統設定
+          </button>
         </nav>
 
         {/* Zone 3: Single primary contextual CTA */}
@@ -259,6 +291,7 @@ function AppContent() {
           recentLogs={scanLogs}
           zones={zones}
           recentParcelsCount={scannerRecentParcels.length}
+          syncDays={syncDays}
           onScanSuccess={refreshAll}
         />
       ) : (
@@ -280,6 +313,8 @@ function AppContent() {
           sseConnected={sseConnected}
           onRefresh={refreshAll}
           providerStatus={providerStatus}
+          syncDays={syncDays}
+          onSaveSyncDays={handleSaveSyncDays}
         />
       )}
     </div>

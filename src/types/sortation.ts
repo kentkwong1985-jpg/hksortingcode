@@ -10,7 +10,11 @@ export type ParcelStatus =
 
 export type ScanResultStatus = 'SUCCESS' | 'DUPLICATE' | 'EXCEPTION' | 'NOT_FOUND';
 
-export type DataScope = '3d' | 'all';
+export type DataScope = 'recent' | 'all';
+
+export interface AppSettings {
+  syncDays: number;
+}
 
 export interface LatLng {
   lat: number;
@@ -100,9 +104,10 @@ export interface GeocodeBatchItemResponse {
   ok: boolean;
   lat: number | null;
   lng: number | null;
-  provider: ActiveGeocodeEngine | 'none';
+  provider: GeocodeProvider;
   confidence: string;
   formattedAddress: string;
+  cached?: boolean;
   quotaExceeded?: boolean;
   error?: string;
 }

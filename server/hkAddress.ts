@@ -678,3 +678,56 @@ export function buildHkAddressQueries(
 
   return Array.from(new Set(queries)).slice(0, 8);
 }
+
+/**
+ * Produces a deterministic building-level cache key in Traditional Chinese / lowercase ASCII.
+ * Strips vertical unit/floor tokens (e.g. "12樓", "A室", "Flat A/6F", "G/F") while preserving
+ * horizontal identifiers (street numbers, blocks/towers, phases, estates, and districts).
+ */
+export function normalizeHkBuildingCacheKey(
+  rawAddress: string,
+  city?: string,
+  district?: string
+): string {
+  const cleaned = (rawAddress || '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[，、；。．]+/g, ' ')
+    .replace(/\bHong\s*kong\b/gi, 'Hong Kong')
+    .replace(/(香港特别行政区|香港特別行政區)/g, '香港')
+    .replace(/(香港\s*){2,}/g, '香港')
+    .replace(/((九龙|九龍|新界|香港岛|香港島)\s*){2,}/g, '$2 ')
+    .replace(/(新界|九龙|九龍|香港岛|香港島)\s*([\u4e00-\u9fff]{1,4}[区區])\s*\1\s*\2/g, '$1 $2')
+    .replace(/(([\u4e00-\u9fff]{2,4}[区區])\s*)\1+/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleaned) return '';
+
+  const trad = toTraditionalHkChinese(cleaned);
+  const tradDistrict = toTraditionalHkChinese(district || '').trim();
+  const tradCity = toTraditionalHkChinese(city || '').trim();
+
+  // Strip only vertical floor/flat/room tokens; keep block/tower/phase/street numbers intact
+  const buildingLevel = trad
+    .replace(/\b(?:flat|rm|room|unit|suite|apt)\s*[a-z0-9&-]*\s*(?:\/\s*(?:ug|lg|g|m|b|[0-9]{1,2})\s*f)?\b/gi, ' ')
+    .replace(/\b(?:ug|lg|g|m|b|[0-9]{1,2})\s*\/\s*f\b/gi, ' ')
+    .replace(/\b(?:floor|flr)\s*[a-z0-9-]*\b/gi, ' ')
+    .replace(/\b[0-9]{1,2}\s*f\b/gi, ' ')
+    .replace(/[A-Za-z0-9-]{1,6}\s*室/g, ' ')
+    .replace(/[0-9一二三四五六七八九十百]+[樓層]/g, ' ')
+    .replace(/(?:地下|地庫|閣樓|天台|平台)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const base = buildingLevel.length >= 3 ? buildingLevel : trad;
+  const withContext =
+    tradDistrict && !base.includes(tradDistrict.replace(/區$/, ''))
+      ? `${tradCity} ${tradDistrict} ${base}`
+      : base;
+
+  return withContext
+    .toLowerCase()
+    .replace(/[\s,.'"/\\-]+/g, '')
+    .slice(0, 240);
+}
+

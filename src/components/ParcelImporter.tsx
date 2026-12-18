@@ -52,6 +52,7 @@ interface ParcelImporterProps {
   isLoadingParcels?: boolean;
   onRefresh: () => void;
   providerStatus: ProviderStatus;
+  syncDays: number;
   onJumpToExceptions: () => void;
   onJumpToZones: () => void;
 }
@@ -84,6 +85,7 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
   isLoadingParcels,
   onRefresh,
   providerStatus,
+  syncDays,
   onJumpToExceptions,
   onJumpToZones,
 }) => {
@@ -150,11 +152,29 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
     const processedRecords: ParcelRecord[] = [];
     let geocodeFailed = 0;
     let outOfZone = 0;
+    let cachedReusedCount = 0;
     const errorCounts = new Map<string, number>();
 
     try {
-      for (let i = 0; i < stagedRows.length; i += CHUNK_SIZE) {
-        const chunk = stagedRows.slice(i, i + CHUNK_SIZE);
+      // Deduplicate identical addresses within the uploaded Excel batch before hitting /api/geocode/batch
+      const makeBatchKey = (r: RawExcelParcelRow) =>
+        `${r.cleanedAddress.toLowerCase().replace(/\s+/g, '')}|${r.city}|${r.district}`;
+
+      const uniqueReps: RawExcelParcelRow[] = [];
+      const seenKeys = new Set<string>();
+      for (const row of stagedRows) {
+        const k = makeBatchKey(row);
+        if (!seenKeys.has(k)) {
+          seenKeys.add(k);
+          uniqueReps.push(row);
+        }
+      }
+
+      const geoByKey = new Map<string, Awaited<ReturnType<typeof geocodeBatchAddresses>>[number]>();
+      let processedUnique = 0;
+
+      for (let i = 0; i < uniqueReps.length; i += CHUNK_SIZE) {
+        const chunk = uniqueReps.slice(i, i + CHUNK_SIZE);
         const geoResults = await geocodeBatchAddresses(
           chunk.map((r) => ({
             id: r.trackingNumber,
@@ -167,68 +187,94 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
         );
 
         const resultMap = new Map(geoResults.map((g) => [g.id, g]));
-
-        for (const row of chunk) {
-          const geo = resultMap.get(row.trackingNumber);
-          let status: ParcelStatus = 'EXCEPTION_GEOCODE';
-          let dispatchCode = '';
-          let zoneName = '';
-          let zoneDescription = '';
-          let lat: number | null = null;
-          let lng: number | null = null;
-
-          if (geo && geo.ok && typeof geo.lat === 'number' && typeof geo.lng === 'number') {
-            lat = geo.lat;
-            lng = geo.lng;
-            const matchedDetail = findMatchingDispatchZoneDetail(lat, lng, zones);
-            if (matchedDetail) {
-              status = 'MATCHED';
-              dispatchCode = matchedDetail.zone.code;
-              zoneName = matchedDetail.zone.name;
-              zoneDescription = matchedDetail.description;
-              matched++;
-            } else {
-              status = 'EXCEPTION_OUT_OF_ZONE';
-              exceptions++;
-              outOfZone++;
-            }
-          } else {
-            status = 'EXCEPTION_GEOCODE';
-            exceptions++;
-            geocodeFailed++;
-            const reason = geo?.error || 'Address not found';
-            errorCounts.set(reason, (errorCounts.get(reason) || 0) + 1);
+        for (const rep of chunk) {
+          const g = resultMap.get(rep.trackingNumber);
+          if (g) {
+            geoByKey.set(makeBatchKey(rep), g);
           }
-
-          processedRecords.push({
-            trackingNumber: row.trackingNumber,
-            city: row.city,
-            district: row.district,
-            cleanedAddress: row.cleanedAddress,
-            lat,
-            lng,
-            geocodeProvider: geo?.provider || 'none',
-            geocodeConfidence: geo?.confidence || (geo?.error ? geo.error.slice(0, 64) : 'FAILED'),
-            geocodeExpiresAt: geo?.provider === 'google' ? Date.now() + GOOGLE_TTL_MS : null,
-            dispatchCode,
-            zoneName,
-            zoneDescription,
-            status,
-            scanCount: 0,
-            scannedAt: null,
-          });
-
-          done++;
+          processedUnique++;
         }
 
-        setProgress({ done, total, matched, exceptions });
+        const approxDone = Math.min(
+          total,
+          Math.round((processedUnique / Math.max(uniqueReps.length, 1)) * total)
+        );
+        setProgress({ done: approxDone, total, matched, exceptions });
       }
+
+      const countedRepKeys = new Set<string>();
+
+      for (const row of stagedRows) {
+        const key = makeBatchKey(row);
+        const geo = geoByKey.get(key);
+        const isFirstOccurrence = !countedRepKeys.has(key);
+        countedRepKeys.add(key);
+
+        if (geo?.ok && (!isFirstOccurrence || geo.cached)) {
+          cachedReusedCount++;
+        }
+
+        let status: ParcelStatus = 'EXCEPTION_GEOCODE';
+        let dispatchCode = '';
+        let zoneName = '';
+        let zoneDescription = '';
+        let lat: number | null = null;
+        let lng: number | null = null;
+
+        if (geo && geo.ok && typeof geo.lat === 'number' && typeof geo.lng === 'number') {
+          lat = geo.lat;
+          lng = geo.lng;
+          const matchedDetail = findMatchingDispatchZoneDetail(lat, lng, zones);
+          if (matchedDetail) {
+            status = 'MATCHED';
+            dispatchCode = matchedDetail.zone.code;
+            zoneName = matchedDetail.zone.name;
+            zoneDescription = matchedDetail.description;
+            matched++;
+          } else {
+            status = 'EXCEPTION_OUT_OF_ZONE';
+            exceptions++;
+            outOfZone++;
+          }
+        } else {
+          status = 'EXCEPTION_GEOCODE';
+          exceptions++;
+          geocodeFailed++;
+          const reason = geo?.error || 'Address not found';
+          errorCounts.set(reason, (errorCounts.get(reason) || 0) + 1);
+        }
+
+        processedRecords.push({
+          trackingNumber: row.trackingNumber,
+          city: row.city,
+          district: row.district,
+          cleanedAddress: row.cleanedAddress,
+          lat,
+          lng,
+          geocodeProvider: geo?.provider || 'none',
+          geocodeConfidence: geo?.confidence || (geo?.error ? geo.error.slice(0, 64) : 'FAILED'),
+          geocodeExpiresAt: geo?.provider === 'google' ? Date.now() + GOOGLE_TTL_MS : null,
+          dispatchCode,
+          zoneName,
+          zoneDescription,
+          status,
+          scanCount: 0,
+          scannedAt: null,
+        });
+
+        done++;
+      }
+
+      setProgress({ done: total, total, matched, exceptions });
 
       await upsertParcelsBatchLocal(processedRecords);
       setStagedRows(null);
 
       const topError = Array.from(errorCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
       const detailParts: string[] = [];
+      if (cachedReusedCount > 0) {
+        detailParts.push(`複用舊座標/同地址快取 ${cachedReusedCount} 筆，免重複呼叫 API`);
+      }
       if (geocodeFailed > 0) {
         detailParts.push(`無法定位 ${geocodeFailed} 筆${topError ? `（主因：${topError}）` : ''}`);
       }
@@ -296,7 +342,7 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
         <div>
           <h1 className="text-2xl font-bold text-slate-900">運單匯入與分撥計算</h1>
           <p className="text-sm text-slate-600 mt-1">
-            匯入宅配 Excel 清表（索引「运单编号」），永久保存於本地 SQLite 資料庫並自動同步近 3 天數據至現場掃描端。
+            匯入宅配 Excel 清表（索引「运单编号」），永久保存於本地 SQLite 資料庫並自動同步近 {syncDays} 天數據至現場掃描端。
           </p>
         </div>
 
@@ -343,7 +389,7 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="text-xs font-medium text-slate-500">
-            {scope === '3d' ? '近 3 天總運單數' : '歷史永久總運單數'}
+            {scope === 'recent' ? `近 ${syncDays} 天總運單數` : '歷史永久總運單數'}
           </div>
           <div className="mt-1 text-2xl font-bold text-slate-900 font-mono-tabular">
             {stats.total}
@@ -530,18 +576,18 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
-            {/* Scope Toggle: Recent 3 Days vs All Historical Records */}
+            {/* Scope Toggle: Recent Configurable Days vs All Historical Records */}
             <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
               <button
                 type="button"
-                onClick={() => onScopeChange('3d')}
+                onClick={() => onScopeChange('recent')}
                 className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                  scope === '3d'
+                  scope === 'recent'
                     ? 'bg-slate-900 text-white shadow-sm'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                近 3 天活躍
+                近 {syncDays} 天活躍
               </button>
               <button
                 type="button"

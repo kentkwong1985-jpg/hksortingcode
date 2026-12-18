@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, FileSpreadsheet, Layers } from 'lucide-react';
+import { AlertTriangle, FileSpreadsheet, Layers, Settings } from 'lucide-react';
 import {
   DataScope,
   DispatchZone,
@@ -10,8 +10,9 @@ import {
 import { ParcelImporter, ParcelStatusFilter } from './ParcelImporter';
 import { ExceptionQueue } from './ExceptionQueue';
 import { ZoneManager } from './ZoneManager';
+import { SystemSettings } from './SystemSettings';
 
-export type AdminTab = 'parcels' | 'exceptions' | 'zones';
+export type AdminTab = 'parcels' | 'exceptions' | 'zones' | 'settings';
 
 interface AdminDashboardProps {
   activeTab: AdminTab;
@@ -31,6 +32,8 @@ interface AdminDashboardProps {
   sseConnected: boolean;
   onRefresh: () => void;
   providerStatus: ProviderStatus;
+  syncDays: number;
+  onSaveSyncDays: (days: number) => Promise<void>;
 }
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
@@ -51,30 +54,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   sseConnected,
   onRefresh,
   providerStatus,
+  syncDays,
+  onSaveSyncDays,
 }) => {
   const navItems: Array<{
     id: AdminTab;
     label: string;
     icon: React.ReactNode;
-    count?: number;
+    meta?: string;
   }> = [
     {
       id: 'parcels',
       label: '運單匯入與列表',
       icon: <FileSpreadsheet className="w-4 h-4 shrink-0" />,
-      count: allStats.total,
+      meta: String(allStats.total),
     },
     {
       id: 'exceptions',
       label: '異常人工覆核',
       icon: <AlertTriangle className="w-4 h-4 shrink-0" />,
-      count: allStats.exceptions,
+      meta: String(allStats.exceptions),
     },
     {
       id: 'zones',
       label: 'KML/KMZ 圖層',
       icon: <Layers className="w-4 h-4 shrink-0" />,
-      count: zones.length,
+      meta: String(zones.length),
+    },
+    {
+      id: 'settings',
+      label: '系統設定',
+      icon: <Settings className="w-4 h-4 shrink-0" />,
+      meta: `${syncDays} 天`,
     },
   ];
 
@@ -103,13 +114,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {item.icon}
                 {item.label}
               </span>
-              {typeof item.count === 'number' && (
+              {item.meta && (
                 <span
-                  className={`font-mono-tabular text-xs ${
+                  className={`font-mono-tabular text-xs whitespace-nowrap ${
                     active ? 'text-slate-300' : 'text-slate-400'
                   }`}
                 >
-                  {item.count}
+                  {item.meta}
                 </span>
               )}
             </button>
@@ -125,9 +136,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {sseConnected ? '即時同步中' : '重新連線中'}
               </span>
             </div>
-            <div className="flex items-center justify-between">
-              <span>掃描端快取</span>
-              <span className="font-mono-tabular text-slate-700">近 3 天</span>
+            <div className="flex items-center justify-between gap-2">
+              <span>掃描端同步</span>
+              <button
+                type="button"
+                onClick={() => onChangeTab('settings')}
+                className="font-mono-tabular text-blue-700 hover:text-blue-800 hover:underline cursor-pointer whitespace-nowrap"
+              >
+                近 {syncDays} 天
+              </button>
             </div>
           </div>
 
@@ -166,8 +183,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             >
               {item.icon}
               <span>{item.label}</span>
-              {typeof item.count === 'number' && (
-                <span className="font-mono-tabular opacity-75">({item.count})</span>
+              {item.meta && (
+                <span className="font-mono-tabular opacity-75">({item.meta})</span>
               )}
             </button>
           );
@@ -190,6 +207,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             isLoadingParcels={isLoadingParcels}
             onRefresh={onRefresh}
             providerStatus={providerStatus}
+            syncDays={syncDays}
             onJumpToExceptions={() => onChangeTab('exceptions')}
             onJumpToZones={() => onChangeTab('zones')}
           />
@@ -204,6 +222,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         )}
         {activeTab === 'zones' && (
           <ZoneManager activeZones={zones} onZonesSaved={onRefresh} />
+        )}
+        {activeTab === 'settings' && (
+          <SystemSettings syncDays={syncDays} onSaveSyncDays={onSaveSyncDays} />
         )}
       </main>
     </div>

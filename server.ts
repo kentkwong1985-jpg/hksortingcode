@@ -5,19 +5,29 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
+  GOOGLE_GEOCODE_TTL_MS,
+  MAX_SYNC_DAYS,
+  MIN_SYNC_DAYS,
   exportParcels,
   getAllDispatchZones,
+  getCachedGeocodeEntry,
   getParcelStats,
   getRecentSyncData,
+  getSyncDays,
   purgeExpiredGoogleCoordinates,
   queryParcels,
   replaceAllDispatchZones,
+  saveGeocodeCacheEntries,
   scanParcelInDb,
+  setSyncDays,
   updateParcelResolutionDb,
   upsertParcels,
 } from './server/db.ts';
 import type { DbDispatchZone, DbParcel } from './server/db.ts';
-import { buildHkAddressQueries } from './server/hkAddress.ts';
+import {
+  buildHkAddressQueries,
+  normalizeHkBuildingCacheKey,
+} from './server/hkAddress.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,14 +41,17 @@ interface GeocodeQueryInput {
   district?: string;
 }
 
+type CachedOrManualProvider = ActiveProvider | 'manual';
+
 interface GeocodeResult {
   id: string;
   ok: boolean;
   lat: number | null;
   lng: number | null;
-  provider: ActiveProvider | 'none';
+  provider: CachedOrManualProvider | 'none';
   confidence: string;
   formattedAddress: string;
+  cached?: boolean;
   quotaExceeded?: boolean;
   error?: string;
 }
@@ -46,10 +59,10 @@ interface GeocodeResult {
 interface CacheEntry {
   lat: number;
   lng: number;
-  provider: ActiveProvider;
+  provider: CachedOrManualProvider;
   confidence: string;
   formattedAddress: string;
-  expiresAt: number;
+  expiresAt: number | null;
 }
 
 const HK_BOUNDS = {
@@ -60,8 +73,9 @@ const HK_BOUNDS = {
 };
 
 const geocodeCache = new Map<string, CacheEntry>();
-const MAX_CACHE_SIZE = 4000;
-const GOOGLE_TTL_MS = 29 * 24 * 60 * 60 * 1000;
+const inFlightGeocode = new Map<string, Promise<Omit<GeocodeResult, 'id'>>>();
+const MAX_CACHE_SIZE = 6000;
+const GOOGLE_TTL_MS = GOOGLE_GEOCODE_TTL_MS;
 
 // Connected SSE clients for multi-device sync
 const sseClients = new Set<Response>();
@@ -99,11 +113,35 @@ function setCache(key: string, entry: CacheEntry) {
 function getCache(key: string): CacheEntry | null {
   const entry = geocodeCache.get(key);
   if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
+  if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
     geocodeCache.delete(key);
     return null;
   }
   return entry;
+}
+
+function lookupCachedGeocode(keysToCheck: string[]): CacheEntry | null {
+  for (const key of keysToCheck) {
+    if (!key) continue;
+    const mem = getCache(key);
+    if (mem) return mem;
+  }
+
+  const dbHit = getCachedGeocodeEntry(keysToCheck);
+  if (dbHit) {
+    const entry: CacheEntry = {
+      lat: dbHit.lat,
+      lng: dbHit.lng,
+      provider: dbHit.provider,
+      confidence: dbHit.confidence,
+      formattedAddress: dbHit.formattedAddress,
+      expiresAt: dbHit.expiresAt,
+    };
+    setCache(dbHit.cacheKey, entry);
+    return entry;
+  }
+
+  return null;
 }
 
 const COARSE_MAPTILER_PLACE_TYPES = new Set([
@@ -353,88 +391,186 @@ async function resolveSingleAddress(
     }
   }
 
-  let lastError = 'Address not found';
-  let quotaExceeded = false;
+  const buildingKey = normalizeHkBuildingCacheKey(item.address, item.city, item.district);
+  const queriesByProvider = new Map<ActiveProvider, string[]>();
+  const cacheKeysToCheck: string[] = [];
+
+  if (buildingKey) {
+    cacheKeysToCheck.push(`addr:manual:${buildingKey}`);
+  }
 
   for (const provider of providersToTry) {
-    const apiKey = provider === 'maptiler' ? keys.maptiler : keys.google;
-    if (!apiKey) {
-      lastError = `${provider === 'maptiler' ? 'MAPTILER_API_KEY' : 'GOOGLE_MAPS_API_KEY'} not configured`;
-      continue;
-    }
-
     const queries =
       provider === primaryProvider
         ? primaryQueries
         : buildHkAddressQueries(item.address, item.city, item.district, provider);
+    queriesByProvider.set(provider, queries);
 
+    if (buildingKey) {
+      cacheKeysToCheck.push(`addr:${provider}:${buildingKey}`);
+    }
     for (const q of queries) {
-      const cacheKey = `${provider}:${q.toLowerCase()}`;
-      const cached = getCache(cacheKey);
-      if (cached) {
-        return {
-          id: item.id,
-          ok: true,
-          lat: cached.lat,
-          lng: cached.lng,
-          provider: cached.provider,
-          confidence: cached.confidence,
-          formattedAddress: cached.formattedAddress,
-        };
-      }
-
-      const result =
-        provider === 'maptiler'
-          ? await geocodeWithMapTiler(q, apiKey)
-          : await geocodeWithGoogleMaps(q, apiKey);
-
-      if (result.quotaExceeded) {
-        quotaExceeded = true;
-        lastError = result.error || 'Quota exceeded';
-        break;
-      }
-
-      if ('authError' in result && result.authError) {
-        lastError = result.error || 'Authentication error';
-        break;
-      }
-
-      if (result.ok && typeof result.lat === 'number' && typeof result.lng === 'number') {
-        const entry: CacheEntry = {
-          lat: result.lat,
-          lng: result.lng,
-          provider,
-          confidence: result.confidence || 'GEOCODED',
-          formattedAddress: result.formattedAddress || q,
-          expiresAt: Date.now() + GOOGLE_TTL_MS,
-        };
-        setCache(cacheKey, entry);
-        return {
-          id: item.id,
-          ok: true,
-          lat: entry.lat,
-          lng: entry.lng,
-          provider,
-          confidence: entry.confidence,
-          formattedAddress: entry.formattedAddress,
-        };
-      }
-
-      lastError = result.error || lastError;
+      cacheKeysToCheck.push(`q:${provider}:${q.toLowerCase()}`);
     }
   }
 
-  return {
-    id: item.id,
-    ok: false,
-    lat: null,
-    lng: null,
-    provider: 'none',
-    confidence: 'FAILED',
-    formattedAddress: primaryQueries[0] || item.address,
-    quotaExceeded,
-    error: lastError,
-  };
+  const cachedHit = lookupCachedGeocode(cacheKeysToCheck);
+  if (cachedHit) {
+    return {
+      id: item.id,
+      ok: true,
+      lat: cachedHit.lat,
+      lng: cachedHit.lng,
+      provider: cachedHit.provider,
+      confidence: cachedHit.confidence,
+      formattedAddress: cachedHit.formattedAddress,
+      cached: true,
+    };
+  }
+
+  const inFlightKey = `${primaryProvider}:${enableFallback ? '1' : '0'}:${buildingKey || primaryQueries[0].toLowerCase()}`;
+  const existingInFlight = inFlightGeocode.get(inFlightKey);
+  if (existingInFlight) {
+    const shared = await existingInFlight;
+    return {
+      id: item.id,
+      ...shared,
+      cached: shared.ok ? true : shared.cached,
+    };
+  }
+
+  const workPromise = (async (): Promise<Omit<GeocodeResult, 'id'>> => {
+    let lastError = 'Address not found';
+    let quotaExceeded = false;
+
+    for (const provider of providersToTry) {
+      const apiKey = provider === 'maptiler' ? keys.maptiler : keys.google;
+      if (!apiKey) {
+        lastError = `${provider === 'maptiler' ? 'MAPTILER_API_KEY' : 'GOOGLE_MAPS_API_KEY'} not configured`;
+        continue;
+      }
+
+      const queries = queriesByProvider.get(provider) || [];
+
+      for (const q of queries) {
+        const queryCacheKey = `q:${provider}:${q.toLowerCase()}`;
+        const perQueryHit = lookupCachedGeocode([
+          ...(buildingKey ? [`addr:${provider}:${buildingKey}`] : []),
+          queryCacheKey,
+        ]);
+        if (perQueryHit) {
+          return {
+            ok: true,
+            lat: perQueryHit.lat,
+            lng: perQueryHit.lng,
+            provider: perQueryHit.provider,
+            confidence: perQueryHit.confidence,
+            formattedAddress: perQueryHit.formattedAddress,
+            cached: true,
+          };
+        }
+
+        const result =
+          provider === 'maptiler'
+            ? await geocodeWithMapTiler(q, apiKey)
+            : await geocodeWithGoogleMaps(q, apiKey);
+
+        if (result.quotaExceeded) {
+          quotaExceeded = true;
+          lastError = result.error || 'Quota exceeded';
+          break;
+        }
+
+        if ('authError' in result && result.authError) {
+          lastError = result.error || 'Authentication error';
+          break;
+        }
+
+        if (result.ok && typeof result.lat === 'number' && typeof result.lng === 'number') {
+          const expiresAt = provider === 'google' ? Date.now() + GOOGLE_TTL_MS : null;
+          const entry: CacheEntry = {
+            lat: result.lat,
+            lng: result.lng,
+            provider,
+            confidence: result.confidence || 'GEOCODED',
+            formattedAddress: result.formattedAddress || q,
+            expiresAt,
+          };
+
+          const entriesToSave: Array<{
+            cacheKey: string;
+            provider: ActiveProvider;
+            queryText: string;
+            lat: number;
+            lng: number;
+            confidence: string;
+            formattedAddress: string;
+            expiresAt: number | null;
+          }> = [];
+
+          setCache(queryCacheKey, entry);
+          entriesToSave.push({
+            cacheKey: queryCacheKey,
+            provider,
+            queryText: q,
+            lat: entry.lat,
+            lng: entry.lng,
+            confidence: entry.confidence,
+            formattedAddress: entry.formattedAddress,
+            expiresAt,
+          });
+
+          if (buildingKey) {
+            const addrCacheKey = `addr:${provider}:${buildingKey}`;
+            setCache(addrCacheKey, entry);
+            entriesToSave.push({
+              cacheKey: addrCacheKey,
+              provider,
+              queryText: item.address,
+              lat: entry.lat,
+              lng: entry.lng,
+              confidence: entry.confidence,
+              formattedAddress: entry.formattedAddress,
+              expiresAt,
+            });
+          }
+
+          saveGeocodeCacheEntries(entriesToSave);
+
+          return {
+            ok: true,
+            lat: entry.lat,
+            lng: entry.lng,
+            provider,
+            confidence: entry.confidence,
+            formattedAddress: entry.formattedAddress,
+            cached: false,
+          };
+        }
+
+        lastError = result.error || lastError;
+      }
+    }
+
+    return {
+      ok: false,
+      lat: null,
+      lng: null,
+      provider: 'none',
+      confidence: 'FAILED',
+      formattedAddress: primaryQueries[0] || item.address,
+      quotaExceeded,
+      error: lastError,
+    };
+  })();
+
+  inFlightGeocode.set(inFlightKey, workPromise);
+  try {
+    const resolved = await workPromise;
+    return { id: item.id, ...resolved };
+  } finally {
+    inFlightGeocode.delete(inFlightKey);
+  }
 }
 
 async function runWithConcurrency<T, R>(items: T[], limit: number, worker: (item: T) => Promise<R>): Promise<R[]> {
@@ -482,7 +618,41 @@ async function startServer() {
     });
   });
 
-  // Recent 3-day sync endpoint for mobile/tablet scanner terminals
+  // App settings (e.g. scanner sync window days)
+  app.get('/api/settings', (_req: Request, res: Response) => {
+    try {
+      res.json({ syncDays: getSyncDays() });
+    } catch (err) {
+      console.error('Get settings error:', err);
+      res.status(500).json({ error: 'Failed to load settings' });
+    }
+  });
+
+  app.put('/api/settings', (req: Request, res: Response) => {
+    try {
+      const raw = (req.body as { syncDays?: unknown })?.syncDays;
+      const parsed = typeof raw === 'number' ? raw : Number(raw);
+      if (
+        !Number.isFinite(parsed) ||
+        !Number.isInteger(parsed) ||
+        parsed < MIN_SYNC_DAYS ||
+        parsed > MAX_SYNC_DAYS
+      ) {
+        res.status(400).json({
+          error: `同步日數必須為 ${MIN_SYNC_DAYS} 至 ${MAX_SYNC_DAYS} 之間的整數`,
+        });
+        return;
+      }
+      const saved = setSyncDays(parsed);
+      broadcastSse('settings_updated', { syncDays: saved, ts: Date.now() });
+      res.json({ syncDays: saved });
+    } catch (err) {
+      console.error('Update settings error:', err);
+      res.status(500).json({ error: 'Failed to save settings' });
+    }
+  });
+
+  // Recent sync endpoint for mobile/tablet scanner terminals (configurable days window)
   app.get('/api/sync/recent', (_req: Request, res: Response) => {
     try {
       purgeExpiredGoogleCoordinates();
@@ -523,14 +693,15 @@ async function startServer() {
   // Parcels queries & export
   app.get('/api/parcels', (req: Request, res: Response) => {
     try {
-      const scope = req.query.scope === '3d' ? '3d' : 'all';
+      const scope =
+        req.query.scope === 'recent' || req.query.scope === '3d' ? 'recent' : 'all';
       const status = typeof req.query.status === 'string' ? req.query.status : 'ALL';
       const search = typeof req.query.search === 'string' ? req.query.search : '';
       const limit = Number(req.query.limit || 500);
 
       const parcels = queryParcels({ scope, status, search, limit });
       const stats = getParcelStats(scope);
-      res.json({ parcels, stats, scope });
+      res.json({ parcels, stats, scope, syncDays: getSyncDays() });
     } catch (err) {
       console.error('Query parcels error:', err);
       res.status(500).json({ error: 'Failed to query parcels' });
@@ -539,7 +710,8 @@ async function startServer() {
 
   app.get('/api/parcels/export', (req: Request, res: Response) => {
     try {
-      const scope = req.query.scope === '3d' ? '3d' : 'all';
+      const scope =
+        req.query.scope === 'recent' || req.query.scope === '3d' ? 'recent' : 'all';
       const status = typeof req.query.status === 'string' ? req.query.status : 'ALL';
       const search = typeof req.query.search === 'string' ? req.query.search : '';
 

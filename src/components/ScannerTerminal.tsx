@@ -29,6 +29,7 @@ interface ScannerTerminalProps {
   recentLogs: ScanLogRecord[];
   zones?: DispatchZone[];
   recentParcelsCount?: number;
+  syncDays?: number;
   onScanSuccess?: () => void;
 }
 
@@ -44,6 +45,7 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
   recentLogs,
   zones,
   recentParcelsCount,
+  syncDays = 7,
   onScanSuccess,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -692,7 +694,7 @@ export const ScannerTerminal: React.FC<ScannerTerminalProps> = ({
               <div>
                 <h3 className="text-sm font-semibold text-slate-200">最近掃描紀錄</h3>
                 <p className="text-[11px] text-slate-400 mt-0.5 font-mono-tabular">
-                  僅同步近 3 天活躍數據{typeof recentParcelsCount === 'number' ? ` (${recentParcelsCount} 筆)` : ''} · 支援歷史單號即時查核
+                  僅同步近 {syncDays} 天活躍數據{typeof recentParcelsCount === 'number' ? ` (${recentParcelsCount} 筆)` : ''} · 支援歷史單號即時查核
                 </p>
               </div>
               <span className="text-xs text-slate-400 font-mono-tabular">
