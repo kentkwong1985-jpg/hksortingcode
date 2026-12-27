@@ -34,7 +34,7 @@ export async function fetchAppSettings(): Promise<AppSettings> {
   return (await res.json()) as AppSettings;
 }
 
-export async function updateAppSettings(payload: AppSettings): Promise<AppSettings> {
+export async function updateAppSettings(payload: Partial<AppSettings>): Promise<AppSettings> {
   const res = await fetch('/api/settings', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
@@ -180,7 +180,7 @@ export function subscribeLocalSyncEvents(handlers: {
   onZonesUpdated: () => void;
   onParcelsUpdated: () => void;
   onScanRecorded: (payload: { log: ScanLogRecord; parcel: ParcelRecord | null }) => void;
-  onSettingsUpdated?: (payload: { syncDays: number }) => void;
+  onSettingsUpdated?: (payload: Partial<AppSettings>) => void;
   onConnectionError?: () => void;
 }): () => void {
   const es = new EventSource('/api/events');
@@ -189,9 +189,9 @@ export function subscribeLocalSyncEvents(handlers: {
   es.addEventListener('parcels_updated', () => handlers.onParcelsUpdated());
   es.addEventListener('settings_updated', (e) => {
     try {
-      const data = JSON.parse((e as MessageEvent).data) as { syncDays?: number };
-      if (typeof data.syncDays === 'number') {
-        handlers.onSettingsUpdated?.({ syncDays: data.syncDays });
+      const data = JSON.parse((e as MessageEvent).data) as Partial<AppSettings>;
+      if (typeof data.syncDays === 'number' || data.importFilterPrefs) {
+        handlers.onSettingsUpdated?.(data);
       }
     } catch {
       // ignore malformed payload

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   fetchAdminParcels,
+  fetchAppSettings,
   fetchRecentSyncData,
   subscribeLocalSyncEvents,
   updateAppSettings,
@@ -9,6 +10,7 @@ import { fetchProviderStatus } from './services/geocodeClient';
 import {
   DataScope,
   DispatchZone,
+  ImportFilterPreferences,
   ParcelRecord,
   ParcelStats,
   ProviderStatus,
@@ -35,6 +37,13 @@ function AppContent() {
 
   const [adminScope, setAdminScope] = useState<DataScope>('recent');
   const [syncDays, setSyncDays] = useState<number>(7);
+  const [importFilterPrefs, setImportFilterPrefs] = useState<ImportFilterPreferences>({
+    filterMode: 'district',
+    selectedDistricts: [],
+    selectedJtSegments: [],
+    districtSource: 'smart',
+    hasSavedPrefs: false,
+  });
   const [statusFilter, setStatusFilter] = useState<ParcelStatusFilter>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
   const [adminParcels, setAdminParcels] = useState<ParcelRecord[]>([]);
@@ -107,6 +116,16 @@ function AppContent() {
 
   useEffect(() => {
     fetchProviderStatus().then(setProviderStatus).catch(() => {});
+    fetchAppSettings()
+      .then((settings) => {
+        if (typeof settings.syncDays === 'number' && Number.isFinite(settings.syncDays)) {
+          setSyncDays(settings.syncDays);
+        }
+        if (settings.importFilterPrefs) {
+          setImportFilterPrefs(settings.importFilterPrefs);
+        }
+      })
+      .catch(() => {});
     refreshRecentSync();
   }, [refreshRecentSync]);
 
@@ -131,9 +150,14 @@ function AppContent() {
         setSseConnected(true);
         refreshAll();
       },
-      onSettingsUpdated: ({ syncDays: nextDays }) => {
+      onSettingsUpdated: (payload) => {
         setSseConnected(true);
-        setSyncDays(nextDays);
+        if (typeof payload.syncDays === 'number') {
+          setSyncDays(payload.syncDays);
+        }
+        if (payload.importFilterPrefs) {
+          setImportFilterPrefs(payload.importFilterPrefs);
+        }
         refreshAll();
       },
       onConnectionError: () => {
@@ -151,6 +175,18 @@ function AppContent() {
       await refreshAll();
     },
     [refreshAll]
+  );
+
+  const handleSaveImportFilterPrefs = useCallback(
+    async (prefs: ImportFilterPreferences) => {
+      const saved = await updateAppSettings({ importFilterPrefs: prefs });
+      if (saved.importFilterPrefs) {
+        setImportFilterPrefs(saved.importFilterPrefs);
+      } else {
+        setImportFilterPrefs({ ...prefs, hasSavedPrefs: true });
+      }
+    },
+    []
   );
 
   const navigateTo = (targetMode: AppMode, tab?: AdminTab) => {
@@ -315,6 +351,8 @@ function AppContent() {
           providerStatus={providerStatus}
           syncDays={syncDays}
           onSaveSyncDays={handleSaveSyncDays}
+          importFilterPrefs={importFilterPrefs}
+          onSaveImportFilterPrefs={handleSaveImportFilterPrefs}
         />
       )}
     </div>

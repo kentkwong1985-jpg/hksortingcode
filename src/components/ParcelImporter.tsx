@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,6 +13,9 @@ import {
   ActiveGeocodeEngine,
   DataScope,
   DispatchZone,
+  DistrictSourceMode,
+  ImportFilterMode,
+  ImportFilterPreferences,
   ParcelRecord,
   ParcelStats,
   ParcelStatus,
@@ -20,17 +23,24 @@ import {
   RawExcelParcelRow,
 } from '../types/sortation';
 import {
+  ParsedExcelManifest,
   downloadSampleExcelTemplate,
   exportParcelsToExcel,
   parseParcelExcel,
 } from '../utils/excelParser';
 import { findMatchingDispatchZoneDetail } from '../utils/geoMath';
+import {
+  UNKNOWN_DISTRICT_LABEL,
+  UNKNOWN_SEGMENT_LABEL,
+  getCityForHkDistrict,
+} from '../utils/hkDistricts';
 import { geocodeBatchAddresses } from '../services/geocodeClient';
 import {
   fetchParcelsForExport,
   upsertParcelsBatchLocal,
 } from '../services/localDbService';
 import { ParcelEditModal } from './ParcelEditModal';
+import { ExcelFilterPanel } from './ExcelFilterPanel';
 
 export type ParcelStatusFilter =
   | 'ALL'
@@ -53,6 +63,8 @@ interface ParcelImporterProps {
   onRefresh: () => void;
   providerStatus: ProviderStatus;
   syncDays: number;
+  importFilterPrefs: ImportFilterPreferences;
+  onSaveImportFilterPrefs: (prefs: ImportFilterPreferences) => Promise<void>;
   onJumpToExceptions: () => void;
   onJumpToZones: () => void;
 }
@@ -86,11 +98,19 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
   onRefresh,
   providerStatus,
   syncDays,
+  importFilterPrefs,
+  onSaveImportFilterPrefs,
   onJumpToExceptions,
   onJumpToZones,
 }) => {
-  const [stagedRows, setStagedRows] = useState<RawExcelParcelRow[] | null>(null);
-  const [skippedRowsCount, setSkippedRowsCount] = useState(0);
+  const [stagedFileName, setStagedFileName] = useState<string>('');
+  const [stagedManifest, setStagedManifest] = useState<ParsedExcelManifest | null>(null);
+  const [filterMode, setFilterMode] = useState<ImportFilterMode>('district');
+  const [districtSource, setDistrictSource] = useState<DistrictSourceMode>('smart');
+  const [selectedDistricts, setSelectedDistricts] = useState<string[]>([]);
+  const [selectedJtSegments, setSelectedJtSegments] = useState<string[]>([]);
+  const [newSegmentCodes, setNewSegmentCodes] = useState<string[]>([]);
+
   const [primaryProvider, setPrimaryProvider] = useState<ActiveGeocodeEngine>(
     providerStatus.maptilerConfigured
       ? 'maptiler'
@@ -116,33 +136,148 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
     }
   }, [providerStatus.maptilerConfigured, providerStatus.googleConfigured, hasChosenProvider]);
 
+  const applyPrefsToManifest = (
+    manifest: ParsedExcelManifest,
+    prefs: ImportFilterPreferences
+  ) => {
+    const canUseSegment = manifest.carrier === 'jt' || manifest.hasJtSegmentColumn;
+    const presentDistricts = new Set<string>();
+    const presentSegments = new Set<string>();
+    const nextDistrictSource: DistrictSourceMode = prefs.hasSavedPrefs
+      ? prefs.districtSource
+      : 'smart';
+
+    for (const r of manifest.rows) {
+      const dist =
+        nextDistrictSource === 'declared'
+          ? r.declaredDistrict || r.parsedDistrict
+          : r.parsedDistrict || r.declaredDistrict;
+      presentDistricts.add(dist || UNKNOWN_DISTRICT_LABEL);
+      if (canUseSegment) {
+        presentSegments.add(r.jtSegmentCode || UNKNOWN_SEGMENT_LABEL);
+      }
+    }
+
+    setDistrictSource(nextDistrictSource);
+
+    if (prefs.hasSavedPrefs) {
+      const nextMode: ImportFilterMode =
+        prefs.filterMode === 'jt_segment' && canUseSegment ? 'jt_segment' : 'district';
+      setFilterMode(nextMode);
+      setSelectedDistricts(
+        Array.from(presentDistricts).filter((d) => prefs.selectedDistricts.includes(d))
+      );
+
+      if (canUseSegment) {
+        const savedSegSet = new Set(prefs.selectedJtSegments);
+        const segList = Array.from(presentSegments);
+        const savedWasConfigured = savedSegSet.size > 0;
+        if (savedWasConfigured) {
+          setSelectedJtSegments(segList.filter((s) => savedSegSet.has(s)));
+          setNewSegmentCodes(
+            segList
+              .filter((s) => s !== UNKNOWN_SEGMENT_LABEL && !savedSegSet.has(s))
+              .sort((a, b) => a.localeCompare(b, 'en'))
+          );
+        } else {
+          // If user saved district preferences before ever uploading a J&T sheet, default all segments checked once
+          setSelectedJtSegments(prefs.filterMode === 'jt_segment' ? [] : segList);
+          setNewSegmentCodes([]);
+        }
+      } else {
+        setSelectedJtSegments([]);
+        setNewSegmentCodes([]);
+      }
+    } else {
+      setFilterMode('district');
+      setSelectedDistricts(Array.from(presentDistricts));
+      setSelectedJtSegments(canUseSegment ? Array.from(presentSegments) : []);
+      setNewSegmentCodes([]);
+    }
+  };
+
   const handleExcelSelect = async (file: File) => {
     setErrorMsg(null);
     setStatusMsg(null);
     try {
       const parsed = await parseParcelExcel(file);
-      setStagedRows(parsed.rows);
-      setSkippedRowsCount(parsed.skippedCount);
-      setStatusMsg(
-        `已讀取 ${file.name}：有效宅配運單 ${parsed.rows.length} 筆（略過空白或重複 ${parsed.skippedCount} 筆），請選擇地理編碼引擎並開始計算。`
-      );
+      if (parsed.rows.length === 0) {
+        setErrorMsg('檔案中找不到任何有效宅配運單（請確認「运单编号」與地址欄位是否齊全）。');
+        setStagedManifest(null);
+        setStagedFileName('');
+        return;
+      }
+      setStagedFileName(file.name);
+      setStagedManifest(parsed);
+      applyPrefsToManifest(parsed, importFilterPrefs);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Excel 解析失敗');
     }
   };
 
+  const filteredStagedRows = useMemo(() => {
+    if (!stagedManifest) return [];
+    const canUseSegment = stagedManifest.carrier === 'jt' || stagedManifest.hasJtSegmentColumn;
+    if (filterMode === 'jt_segment' && canUseSegment) {
+      const segSet = new Set(selectedJtSegments);
+      return stagedManifest.rows.filter((r) =>
+        segSet.has(r.jtSegmentCode || UNKNOWN_SEGMENT_LABEL)
+      );
+    }
+    const distSet = new Set(selectedDistricts);
+    return stagedManifest.rows.filter((r) => {
+      const d =
+        districtSource === 'declared'
+          ? r.declaredDistrict || r.parsedDistrict
+          : r.parsedDistrict || r.declaredDistrict;
+      return distSet.has(d || UNKNOWN_DISTRICT_LABEL);
+    });
+  }, [stagedManifest, filterMode, districtSource, selectedDistricts, selectedJtSegments]);
+
+  const skippedByFilterCount = stagedManifest
+    ? Math.max(0, stagedManifest.rows.length - filteredStagedRows.length)
+    : 0;
+
+  const handleClearStagedFile = () => {
+    setStagedManifest(null);
+    setStagedFileName('');
+    setNewSegmentCodes([]);
+    setErrorMsg(null);
+    setStatusMsg(null);
+  };
+
   const handleRunBatchSortation = async () => {
-    if (!stagedRows || stagedRows.length === 0) return;
+    if (!stagedManifest || filteredStagedRows.length === 0) return;
     if (zones.length === 0) {
       setErrorMsg('本地資料庫尚未設定任何 KML/KMZ 分撥多邊形，請先前往「KML/KMZ 圖層」發布分撥區域。');
       return;
     }
 
+    const rowsToProcess = filteredStagedRows;
+    const skippedCountByFilter = stagedManifest.rows.length - rowsToProcess.length;
+    const canUseSegment = stagedManifest.carrier === 'jt' || stagedManifest.hasJtSegmentColumn;
+
+    // Persist operator filter preferences (non-blocking)
+    const prefsToSave: ImportFilterPreferences = {
+      filterMode: canUseSegment ? filterMode : importFilterPrefs.filterMode,
+      selectedDistricts:
+        filterMode === 'district' || !canUseSegment
+          ? selectedDistricts
+          : importFilterPrefs.selectedDistricts,
+      selectedJtSegments:
+        canUseSegment && filterMode === 'jt_segment'
+          ? selectedJtSegments
+          : importFilterPrefs.selectedJtSegments,
+      districtSource,
+      hasSavedPrefs: true,
+    };
+    onSaveImportFilterPrefs(prefsToSave).catch(() => {});
+
     setIsProcessing(true);
     setErrorMsg(null);
     setStatusMsg(null);
 
-    const total = stagedRows.length;
+    const total = rowsToProcess.length;
     let done = 0;
     let matched = 0;
     let exceptions = 0;
@@ -156,13 +291,27 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
     const errorCounts = new Map<string, number>();
 
     try {
-      // Deduplicate identical addresses within the uploaded Excel batch before hitting /api/geocode/batch
-      const makeBatchKey = (r: RawExcelParcelRow) =>
-        `${r.cleanedAddress.toLowerCase().replace(/\s+/g, '')}|${r.city}|${r.district}`;
+      const resolveRowAdmin = (r: RawExcelParcelRow) => {
+        const effDist =
+          districtSource === 'declared'
+            ? r.declaredDistrict || r.parsedDistrict
+            : r.parsedDistrict || r.declaredDistrict;
+        const effCity =
+          districtSource === 'declared'
+            ? r.declaredCity || getCityForHkDistrict(effDist) || r.city
+            : r.parsedCity || getCityForHkDistrict(effDist) || r.city;
+        return { city: effCity, district: effDist };
+      };
+
+      // Deduplicate identical addresses within the SELECTED batch before hitting /api/geocode/batch
+      const makeBatchKey = (r: RawExcelParcelRow) => {
+        const admin = resolveRowAdmin(r);
+        return `${r.cleanedAddress.toLowerCase().replace(/\s+/g, '')}|${admin.city}|${admin.district}`;
+      };
 
       const uniqueReps: RawExcelParcelRow[] = [];
       const seenKeys = new Set<string>();
-      for (const row of stagedRows) {
+      for (const row of rowsToProcess) {
         const k = makeBatchKey(row);
         if (!seenKeys.has(k)) {
           seenKeys.add(k);
@@ -176,12 +325,15 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
       for (let i = 0; i < uniqueReps.length; i += CHUNK_SIZE) {
         const chunk = uniqueReps.slice(i, i + CHUNK_SIZE);
         const geoResults = await geocodeBatchAddresses(
-          chunk.map((r) => ({
-            id: r.trackingNumber,
-            address: r.rawAddress,
-            city: r.city,
-            district: r.district,
-          })),
+          chunk.map((r) => {
+            const admin = resolveRowAdmin(r);
+            return {
+              id: r.trackingNumber,
+              address: r.rawAddress,
+              city: admin.city,
+              district: admin.district,
+            };
+          }),
           primaryProvider,
           enableFallback
         );
@@ -204,8 +356,9 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
 
       const countedRepKeys = new Set<string>();
 
-      for (const row of stagedRows) {
+      for (const row of rowsToProcess) {
         const key = makeBatchKey(row);
+        const admin = resolveRowAdmin(row);
         const geo = geoByKey.get(key);
         const isFirstOccurrence = !countedRepKeys.has(key);
         countedRepKeys.add(key);
@@ -246,8 +399,8 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
 
         processedRecords.push({
           trackingNumber: row.trackingNumber,
-          city: row.city,
-          district: row.district,
+          city: admin.city,
+          district: admin.district,
           cleanedAddress: row.cleanedAddress,
           lat,
           lng,
@@ -260,6 +413,9 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
           status,
           scanCount: 0,
           scannedAt: null,
+          carrier: row.carrier,
+          jtSegmentCode: row.jtSegmentCode || '',
+          jtThreeSegmentCode: row.jtThreeSegmentCode || '',
         });
 
         done++;
@@ -268,10 +424,15 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
       setProgress({ done: total, total, matched, exceptions });
 
       await upsertParcelsBatchLocal(processedRecords);
-      setStagedRows(null);
+      setStagedManifest(null);
+      setStagedFileName('');
+      setNewSegmentCodes([]);
 
       const topError = Array.from(errorCounts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0];
       const detailParts: string[] = [];
+      if (skippedCountByFilter > 0) {
+        detailParts.push(`已依篩選略過 ${skippedCountByFilter} 筆`);
+      }
       if (cachedReusedCount > 0) {
         detailParts.push(`複用舊座標/同地址快取 ${cachedReusedCount} 筆，免重複呼叫 API`);
       }
@@ -445,7 +606,7 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
               上傳宅配運單 Excel (.xlsx / .xls / .csv)
             </p>
             <p className="text-xs text-slate-500 mt-1">
-              支援「运单编号」搭配「收件详细地址」或「收件人详细地址」格式，自動提取香港行政區並略過收件人個資
+              支援極兔（可缺重量欄）與德邦車紙（索引「运单编号」），上傳後可篩選香港 18 區或極兔段碼並自動略過收件人個資
             </p>
           </label>
 
@@ -508,15 +669,17 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
 
             <button
               type="button"
-              disabled={!stagedRows || isProcessing || zones.length === 0}
+              disabled={!stagedManifest || filteredStagedRows.length === 0 || isProcessing || zones.length === 0}
               onClick={handleRunBatchSortation}
               className="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
             >
               <Play className="w-4 h-4" />
               {isProcessing
                 ? `批次定位與分撥中 (${progress.done}/${progress.total})...`
-                : stagedRows
-                ? `開始定位並計算分撥代碼 (${stagedRows.length} 筆)`
+                : stagedManifest
+                ? filteredStagedRows.length > 0
+                  ? `開始定位並匯入 ${filteredStagedRows.length} 筆訂單`
+                  : '請至少勾選一個行政區或段碼'
                 : '請先選擇 Excel 檔案'}
             </button>
           </div>
@@ -538,25 +701,31 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
           </div>
         )}
 
-        {/* Staged Preview before running */}
-        {stagedRows && !isProcessing && (
-          <div className="border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs text-slate-600">
-              <span>待計算預覽（顯示前 5 筆 · 略過空白/重複 {skippedRowsCount} 筆）</span>
-              <span className="font-mono-tabular">共 {stagedRows.length} 筆</span>
-            </div>
-            <div className="divide-y divide-slate-100 text-xs">
-              {stagedRows.slice(0, 5).map((r) => (
-                <div key={r.trackingNumber} className="px-4 py-2 flex items-center justify-between gap-4">
-                  <span className="font-mono-tabular font-semibold text-slate-900 shrink-0">
-                    {r.trackingNumber}
-                  </span>
-                  <span className="text-slate-500 shrink-0">{r.district || r.city}</span>
-                  <span className="text-slate-700 truncate flex-1">{r.cleanedAddress}</span>
-                </div>
-              ))}
-            </div>
-          </div>
+        {/* District / J&T Segment Filter & Preview Panel before running */}
+        {stagedManifest && !isProcessing && (
+          <ExcelFilterPanel
+            fileName={stagedFileName}
+            carrier={stagedManifest.carrier}
+            hasWeightColumn={stagedManifest.hasWeightColumn}
+            hasJtSegmentColumn={stagedManifest.hasJtSegmentColumn}
+            skippedBlankOrDupCount={stagedManifest.skippedCount}
+            strippedPiiCount={stagedManifest.strippedPiiCount}
+            rows={stagedManifest.rows}
+            filterMode={filterMode}
+            onFilterModeChange={setFilterMode}
+            districtSource={districtSource}
+            onDistrictSourceChange={setDistrictSource}
+            selectedDistricts={selectedDistricts}
+            onSelectedDistrictsChange={setSelectedDistricts}
+            selectedJtSegments={selectedJtSegments}
+            onSelectedJtSegmentsChange={setSelectedJtSegments}
+            newSegmentCodes={newSegmentCodes}
+            hasSavedPrefs={Boolean(importFilterPrefs.hasSavedPrefs)}
+            onApplySavedPrefs={() => applyPrefsToManifest(stagedManifest, importFilterPrefs)}
+            onClearFile={handleClearStagedFile}
+            selectedRowCount={filteredStagedRows.length}
+            skippedByFilterCount={skippedByFilterCount}
+          />
         )}
 
         {errorMsg && (
@@ -680,7 +849,12 @@ export const ParcelImporter: React.FC<ParcelImporterProps> = ({
                       {renderStatusText(p)}
                     </td>
                     <td className="py-2.5 px-4 text-slate-600 whitespace-nowrap">
-                      {p.district || p.city || '—'}
+                      <span>{p.district || p.city || '—'}</span>
+                      {p.jtSegmentCode ? (
+                        <span className="ml-1.5 font-mono-tabular text-[11px] text-slate-400">
+                          {p.jtSegmentCode}
+                        </span>
+                      ) : null}
                     </td>
                     <td className="py-2.5 px-4 text-slate-700 max-w-md truncate" title={p.cleanedAddress}>
                       {p.cleanedAddress}

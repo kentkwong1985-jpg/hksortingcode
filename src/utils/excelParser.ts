@@ -1,10 +1,18 @@
 import * as XLSX from 'xlsx';
-import { ParcelRecord, ParcelStatus, RawExcelParcelRow } from '../types/sortation';
+import {
+  CarrierType,
+  ParcelRecord,
+  ParcelStatus,
+  RawExcelParcelRow,
+} from '../types/sortation';
 import {
   cleanHkAddressClient,
-  extractHkCityAndDistrict,
   normalizeTrackingNumber,
 } from './geoMath';
+import {
+  classifyParcelDistrict,
+  extractJtSegmentFromThreeSegment,
+} from './hkDistricts';
 
 const HEADER_ALIASES = {
   trackingNumber: [
@@ -28,6 +36,11 @@ const HEADER_ALIASES = {
     '地址',
     'address',
   ],
+  jtSegment: ['段码', '段碼', 'jtsegment', 'segment'],
+  jtThreeSegment: ['三段码', '三段碼', '3段码', '3段碼'],
+  jtLetter: ['字母'],
+  weight: ['订单重量', '訂單重量', '毛重(kg)', '毛重', '重量(kg)', '重量', 'weight'],
+  secondWaybill: ['二段运单号', '二段運單號'],
 };
 
 function normalizeHeaderText(value: unknown): string {
@@ -37,18 +50,26 @@ function normalizeHeaderText(value: unknown): string {
     .toLowerCase();
 }
 
-function findHeaderIndex(headers: string[], candidates: string[]): number {
+function findHeaderIndex(
+  headers: string[],
+  candidates: string[],
+  excludeSubstrings: string[] = []
+): number {
   const normalizedHeaders = headers.map((h) => normalizeHeaderText(h));
+  const normalizedExcludes = excludeSubstrings.map((x) => normalizeHeaderText(x));
+
+  const isExcluded = (h: string) =>
+    normalizedExcludes.length > 0 && normalizedExcludes.some((ex) => h.includes(ex));
 
   for (const c of candidates) {
     const target = normalizeHeaderText(c);
-    const idx = normalizedHeaders.findIndex((h) => h === target);
+    const idx = normalizedHeaders.findIndex((h) => h === target && !isExcluded(h));
     if (idx !== -1) return idx;
   }
 
   for (let i = 0; i < normalizedHeaders.length; i++) {
     const h = normalizedHeaders[i];
-    if (!h) continue;
+    if (!h || isExcluded(h)) continue;
     if (candidates.some((c) => h.includes(normalizeHeaderText(c)))) {
       return i;
     }
@@ -56,11 +77,60 @@ function findHeaderIndex(headers: string[], candidates: string[]): number {
   return -1;
 }
 
-export async function parseParcelExcel(file: File): Promise<{
+function parseOptionalWeight(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const cleaned = String(raw).replace(/[^\d.-]/g, '').trim();
+  if (!cleaned) return null;
+  const num = Number(cleaned);
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function detectCarrierType(params: {
+  hasJtSegmentHeader: boolean;
+  hasJtThreeSegmentHeader: boolean;
+  hasSecondWaybillHeader: boolean;
+  hasRecipientDistrictHeader: boolean;
+  trackingNumbers: string[];
+}): CarrierType {
+  if (params.hasJtSegmentHeader || params.hasJtThreeSegmentHeader) {
+    return 'jt';
+  }
+  if (params.hasSecondWaybillHeader) {
+    return 'deppon';
+  }
+
+  let jtPrefixCount = 0;
+  let dpkPrefixCount = 0;
+  for (const tn of params.trackingNumbers) {
+    if (tn.startsWith('JT')) jtPrefixCount++;
+    else if (tn.startsWith('DPK')) dpkPrefixCount++;
+  }
+
+  if (jtPrefixCount > 0 && jtPrefixCount >= dpkPrefixCount && jtPrefixCount >= Math.ceil(params.trackingNumbers.length * 0.4)) {
+    return 'jt';
+  }
+  if (dpkPrefixCount > 0 && dpkPrefixCount >= Math.ceil(params.trackingNumbers.length * 0.4)) {
+    return 'deppon';
+  }
+  if (params.hasRecipientDistrictHeader) {
+    return 'deppon';
+  }
+  return 'generic';
+}
+
+export interface ParsedExcelManifest {
   rows: RawExcelParcelRow[];
   skippedCount: number;
+  carrier: CarrierType;
+  hasWeightColumn: boolean;
+  hasJtSegmentColumn: boolean;
+  strippedPiiCount: number;
+  mismatchCount: number;
+  shortAddressCount: number;
   detectedColumns: Record<string, string | null>;
-}> {
+}
+
+export async function parseParcelExcel(file: File): Promise<ParsedExcelManifest> {
   const buffer = await file.arrayBuffer();
   const workbook = XLSX.read(buffer, { type: 'array' });
   const firstSheetName = workbook.SheetNames[0];
@@ -84,7 +154,8 @@ export async function parseParcelExcel(file: File): Promise<{
   const maxScanRows = Math.min(matrix.length, 6);
   for (let r = 0; r < maxScanRows; r++) {
     const candidateHeaders = (matrix[r] || []).map((cell) => String(cell ?? '').trim());
-    const tIdx = findHeaderIndex(candidateHeaders, HEADER_ALIASES.trackingNumber);
+    // Always lock on 「运单编号」 and exclude 「二段运单号」
+    const tIdx = findHeaderIndex(candidateHeaders, HEADER_ALIASES.trackingNumber, ['二段']);
     const aIdx = findHeaderIndex(candidateHeaders, HEADER_ALIASES.address);
     if (tIdx !== -1 && aIdx !== -1) {
       headerRowIdx = r;
@@ -97,7 +168,7 @@ export async function parseParcelExcel(file: File): Promise<{
 
   if (headerRowIdx === -1) {
     headers = (matrix[0] || []).map((cell) => String(cell ?? '').trim());
-    trackingIdx = findHeaderIndex(headers, HEADER_ALIASES.trackingNumber);
+    trackingIdx = findHeaderIndex(headers, HEADER_ALIASES.trackingNumber, ['二段']);
     addressIdx = findHeaderIndex(headers, HEADER_ALIASES.address);
     if (trackingIdx === -1) {
       throw new Error('找不到「运单编号」欄位，請確認 Excel 表頭格式');
@@ -110,9 +181,24 @@ export async function parseParcelExcel(file: File): Promise<{
 
   const cityIdx = findHeaderIndex(headers, HEADER_ALIASES.city);
   const districtIdx = findHeaderIndex(headers, HEADER_ALIASES.district);
+  // Make sure 段码 does not accidentally match 三段码
+  const jtSegmentIdx = findHeaderIndex(headers, HEADER_ALIASES.jtSegment, ['三段', '3段']);
+  const jtThreeSegmentIdx = findHeaderIndex(headers, HEADER_ALIASES.jtThreeSegment);
+  const jtLetterIdx = findHeaderIndex(headers, HEADER_ALIASES.jtLetter);
+  const weightIdx = findHeaderIndex(headers, HEADER_ALIASES.weight);
+  const secondWaybillIdx = findHeaderIndex(headers, HEADER_ALIASES.secondWaybill);
 
   const seen = new Set<string>();
-  const rows: RawExcelParcelRow[] = [];
+  const intermediateRows: Array<{
+    trackingNumber: string;
+    colCity: string;
+    colDistrict: string;
+    rawAddress: string;
+    jtSegmentCode: string;
+    jtThreeSegmentCode: string;
+    jtLetter: string;
+    weightKg: number | null;
+  }> = [];
   let skippedCount = 0;
 
   for (let r = headerRowIdx + 1; r < matrix.length; r++) {
@@ -137,33 +223,96 @@ export async function parseParcelExcel(file: File): Promise<{
     }
     seen.add(trackingNumber);
 
-    let city = cityIdx !== -1 ? String(row[cityIdx] ?? '').trim().slice(0, 64) : '';
-    let district = districtIdx !== -1 ? String(row[districtIdx] ?? '').trim().slice(0, 64) : '';
-
-    if (!city || !district) {
-      const extracted = extractHkCityAndDistrict(rawAddress);
-      if (!city) city = extracted.city;
-      if (!district) district = extracted.district;
+    const colCity = cityIdx !== -1 ? String(row[cityIdx] ?? '').trim().slice(0, 64) : '';
+    const colDistrict = districtIdx !== -1 ? String(row[districtIdx] ?? '').trim().slice(0, 64) : '';
+    const jtThreeSegmentCode =
+      jtThreeSegmentIdx !== -1 ? String(row[jtThreeSegmentIdx] ?? '').trim().slice(0, 64) : '';
+    let jtSegmentCode =
+      jtSegmentIdx !== -1
+        ? String(row[jtSegmentIdx] ?? '').trim().toUpperCase().slice(0, 32)
+        : '';
+    if (!jtSegmentCode && jtThreeSegmentCode) {
+      jtSegmentCode = extractJtSegmentFromThreeSegment(jtThreeSegmentCode);
     }
+    const jtLetter =
+      jtLetterIdx !== -1 ? String(row[jtLetterIdx] ?? '').trim().slice(0, 16) : '';
+    const weightKg = weightIdx !== -1 ? parseOptionalWeight(row[weightIdx]) : null;
 
-    // PII fields (收件人姓名 / 收件人电话) are intentionally ignored and never persisted
-    rows.push({
+    // PII fields (收件人姓名 / 收件人电话) are intentionally ignored and never read or persisted
+    intermediateRows.push({
       trackingNumber: trackingNumber.slice(0, 64),
-      city,
-      district,
+      colCity,
+      colDistrict,
       rawAddress,
-      cleanedAddress: cleanHkAddressClient(rawAddress),
+      jtSegmentCode,
+      jtThreeSegmentCode,
+      jtLetter,
+      weightKg,
     });
   }
+
+  const carrier = detectCarrierType({
+    hasJtSegmentHeader: jtSegmentIdx !== -1,
+    hasJtThreeSegmentHeader: jtThreeSegmentIdx !== -1,
+    hasSecondWaybillHeader: secondWaybillIdx !== -1,
+    hasRecipientDistrictHeader: districtIdx !== -1,
+    trackingNumbers: intermediateRows.map((x) => x.trackingNumber),
+  });
+
+  let strippedPiiCount = 0;
+  let mismatchCount = 0;
+  let shortAddressCount = 0;
+
+  const rows: RawExcelParcelRow[] = intermediateRows.map((item) => {
+    const classification = classifyParcelDistrict({
+      rawAddress: item.rawAddress,
+      columnDistrict: item.colDistrict,
+      columnCity: item.colCity,
+    });
+    if (classification.strippedPii) strippedPiiCount++;
+    if (classification.districtMismatch) mismatchCount++;
+    if (classification.isShortAddress) shortAddressCount++;
+
+    const cleanedAddress = cleanHkAddressClient(classification.cleanedRawAddress);
+
+    return {
+      trackingNumber: item.trackingNumber,
+      carrier,
+      city: classification.parsedCity || classification.declaredCity || item.colCity,
+      district: classification.parsedDistrict || classification.declaredDistrict || item.colDistrict,
+      declaredDistrict: classification.declaredDistrict,
+      declaredCity: classification.declaredCity || item.colCity,
+      parsedDistrict: classification.parsedDistrict,
+      parsedCity: classification.parsedCity,
+      districtMismatch: classification.districtMismatch,
+      isShortAddress: classification.isShortAddress,
+      strippedPii: classification.strippedPii,
+      jtSegmentCode: item.jtSegmentCode,
+      jtThreeSegmentCode: item.jtThreeSegmentCode,
+      jtLetter: item.jtLetter,
+      weightKg: item.weightKg,
+      rawAddress: classification.cleanedRawAddress,
+      cleanedAddress,
+    };
+  });
 
   return {
     rows,
     skippedCount,
+    carrier,
+    hasWeightColumn: weightIdx !== -1,
+    hasJtSegmentColumn: jtSegmentIdx !== -1 || jtThreeSegmentIdx !== -1,
+    strippedPiiCount,
+    mismatchCount,
+    shortAddressCount,
     detectedColumns: {
       trackingNumber: headers[trackingIdx] || null,
       city: cityIdx !== -1 ? headers[cityIdx] : null,
       district: districtIdx !== -1 ? headers[districtIdx] : null,
       address: headers[addressIdx] || null,
+      jtSegment: jtSegmentIdx !== -1 ? headers[jtSegmentIdx] : null,
+      jtThreeSegment: jtThreeSegmentIdx !== -1 ? headers[jtThreeSegmentIdx] : null,
+      weight: weightIdx !== -1 ? headers[weightIdx] : null,
     },
   };
 }
@@ -189,12 +338,21 @@ function formatParcelStatusLabel(status: ParcelStatus): string {
   return '異常 · 無法定位';
 }
 
+function formatCarrierLabel(carrier?: CarrierType): string {
+  if (carrier === 'jt') return '極兔 J&T';
+  if (carrier === 'deppon') return '德邦 Deppon';
+  return '通用';
+}
+
 export function exportParcelsToExcel(
   parcels: ParcelRecord[],
   filenamePrefix = 'HK_SortHub_分撥報表'
 ): number {
   const rows = parcels.map((p) => ({
     运单编号: p.trackingNumber,
+    物流商: formatCarrierLabel(p.carrier),
+    極兔段碼: p.jtSegmentCode || '',
+    極兔三段碼: p.jtThreeSegmentCode || '',
     分撥代碼: p.dispatchCode || '',
     分撥區域名稱: p.zoneName || '',
     區域描述: p.zoneDescription || '',
@@ -210,6 +368,9 @@ export function exportParcelsToExcel(
   const ws = XLSX.utils.json_to_sheet(rows);
   ws['!cols'] = [
     { wch: 20 },
+    { wch: 12 },
+    { wch: 10 },
+    { wch: 18 },
     { wch: 14 },
     { wch: 20 },
     { wch: 30 },

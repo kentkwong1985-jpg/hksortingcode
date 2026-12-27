@@ -3,6 +3,7 @@ import { AlertTriangle, FileSpreadsheet, Layers, Settings } from 'lucide-react';
 import {
   DataScope,
   DispatchZone,
+  ImportFilterPreferences,
   ParcelRecord,
   ParcelStats,
   ProviderStatus,
@@ -34,6 +35,8 @@ interface AdminDashboardProps {
   providerStatus: ProviderStatus;
   syncDays: number;
   onSaveSyncDays: (days: number) => Promise<void>;
+  importFilterPrefs: ImportFilterPreferences;
+  onSaveImportFilterPrefs: (prefs: ImportFilterPreferences) => Promise<void>;
 }
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
@@ -56,6 +59,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   providerStatus,
   syncDays,
   onSaveSyncDays,
+  importFilterPrefs,
+  onSaveImportFilterPrefs,
 }) => {
   const navItems: Array<{
     id: AdminTab;
@@ -208,6 +213,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             onRefresh={onRefresh}
             providerStatus={providerStatus}
             syncDays={syncDays}
+            importFilterPrefs={importFilterPrefs}
+            onSaveImportFilterPrefs={onSaveImportFilterPrefs}
             onJumpToExceptions={() => onChangeTab('exceptions')}
             onJumpToZones={() => onChangeTab('zones')}
           />

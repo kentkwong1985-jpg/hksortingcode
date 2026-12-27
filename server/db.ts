@@ -98,8 +98,113 @@ function ensureColumnExists(tableName: string, columnName: string, columnDef: st
 
 ensureColumnExists('dispatch_zones', 'description', "TEXT NOT NULL DEFAULT ''");
 ensureColumnExists('parcels', 'zone_description', "TEXT NOT NULL DEFAULT ''");
+ensureColumnExists('parcels', 'carrier', "TEXT NOT NULL DEFAULT ''");
+ensureColumnExists('parcels', 'jt_segment_code', "TEXT NOT NULL DEFAULT ''");
+ensureColumnExists('parcels', 'jt_three_segment_code', "TEXT NOT NULL DEFAULT ''");
 
 const SYNC_DAYS_SETTING_KEY = 'scanner_sync_days';
+const IMPORT_FILTER_PREFS_KEY = 'import_filter_prefs';
+
+export interface DbImportFilterPreferences {
+  filterMode: 'district' | 'jt_segment';
+  selectedDistricts: string[];
+  selectedJtSegments: string[];
+  districtSource: 'smart' | 'declared';
+  hasSavedPrefs: boolean;
+}
+
+const DEFAULT_IMPORT_FILTER_PREFS: DbImportFilterPreferences = {
+  filterMode: 'district',
+  selectedDistricts: [],
+  selectedJtSegments: [],
+  districtSource: 'smart',
+  hasSavedPrefs: false,
+};
+
+export function getImportFilterPrefs(): DbImportFilterPreferences {
+  const row = db
+    .prepare('SELECT value FROM app_settings WHERE key = ?')
+    .get(IMPORT_FILTER_PREFS_KEY) as { value?: string } | undefined;
+  if (!row || typeof row.value !== 'string') {
+    return { ...DEFAULT_IMPORT_FILTER_PREFS };
+  }
+  try {
+    const parsed = JSON.parse(row.value) as Partial<DbImportFilterPreferences>;
+    return {
+      filterMode: parsed.filterMode === 'jt_segment' ? 'jt_segment' : 'district',
+      selectedDistricts: Array.isArray(parsed.selectedDistricts)
+        ? parsed.selectedDistricts.map((x) => String(x).trim()).filter(Boolean).slice(0, 30)
+        : [],
+      selectedJtSegments: Array.isArray(parsed.selectedJtSegments)
+        ? parsed.selectedJtSegments
+            .map((x) => String(x).trim().toUpperCase())
+            .filter(Boolean)
+            .slice(0, 200)
+        : [],
+      districtSource: parsed.districtSource === 'declared' ? 'declared' : 'smart',
+      hasSavedPrefs: true,
+    };
+  } catch {
+    return { ...DEFAULT_IMPORT_FILTER_PREFS };
+  }
+}
+
+export function setImportFilterPrefs(prefs: {
+  filterMode?: unknown;
+  selectedDistricts?: unknown;
+  selectedJtSegments?: unknown;
+  districtSource?: unknown;
+}): DbImportFilterPreferences {
+  const current = getImportFilterPrefs();
+  const next: DbImportFilterPreferences = {
+    filterMode:
+      prefs.filterMode === 'jt_segment' || prefs.filterMode === 'district'
+        ? prefs.filterMode
+        : current.filterMode,
+    selectedDistricts: Array.isArray(prefs.selectedDistricts)
+      ? Array.from(
+          new Set(
+            prefs.selectedDistricts
+              .map((x) => String(x ?? '').trim().slice(0, 32))
+              .filter(Boolean)
+          )
+        ).slice(0, 30)
+      : current.selectedDistricts,
+    selectedJtSegments: Array.isArray(prefs.selectedJtSegments)
+      ? Array.from(
+          new Set(
+            prefs.selectedJtSegments
+              .map((x) => String(x ?? '').trim().toUpperCase().slice(0, 32))
+              .filter(Boolean)
+          )
+        ).slice(0, 200)
+      : current.selectedJtSegments,
+    districtSource:
+      prefs.districtSource === 'declared' || prefs.districtSource === 'smart'
+        ? prefs.districtSource
+        : current.districtSource,
+    hasSavedPrefs: true,
+  };
+
+  const now = Date.now();
+  db.prepare(`
+    INSERT INTO app_settings (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET
+      value = excluded.value,
+      updated_at = excluded.updated_at
+  `).run(
+    IMPORT_FILTER_PREFS_KEY,
+    JSON.stringify({
+      filterMode: next.filterMode,
+      selectedDistricts: next.selectedDistricts,
+      selectedJtSegments: next.selectedJtSegments,
+      districtSource: next.districtSource,
+    }),
+    now
+  );
+  return next;
+}
 
 export function getSyncDays(): number {
   const row = db
@@ -160,6 +265,9 @@ export interface DbParcel {
   status: 'MATCHED' | 'EXCEPTION_GEOCODE' | 'EXCEPTION_OUT_OF_ZONE' | 'MANUAL_RESOLVED';
   scanCount: number;
   scannedAt: number | null;
+  carrier?: 'jt' | 'deppon' | 'generic';
+  jtSegmentCode?: string;
+  jtThreeSegmentCode?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -215,6 +323,12 @@ function mapParcelRow(row: Record<string, unknown>, zoneDescMap?: Map<string, st
     status: (row.status as DbParcel['status']) || 'EXCEPTION_GEOCODE',
     scanCount: Number(row.scan_count || 0),
     scannedAt: typeof row.scanned_at === 'number' ? row.scanned_at : null,
+    carrier:
+      row.carrier === 'jt' || row.carrier === 'deppon' || row.carrier === 'generic'
+        ? row.carrier
+        : undefined,
+    jtSegmentCode: String(row.jt_segment_code || ''),
+    jtThreeSegmentCode: String(row.jt_three_segment_code || ''),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -480,8 +594,9 @@ export function upsertParcels(
       INSERT INTO parcels (
         tracking_number, city, district, cleaned_address,
         lat, lng, geocode_provider, geocode_confidence, geocode_expires_at,
-        dispatch_code, zone_name, zone_description, status, scan_count, scanned_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        dispatch_code, zone_name, zone_description, status, scan_count, scanned_at,
+        carrier, jt_segment_code, jt_three_segment_code, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(tracking_number) DO UPDATE SET
         city = excluded.city,
         district = excluded.district,
@@ -495,6 +610,9 @@ export function upsertParcels(
         zone_name = excluded.zone_name,
         zone_description = excluded.zone_description,
         status = excluded.status,
+        carrier = CASE WHEN excluded.carrier != '' THEN excluded.carrier ELSE parcels.carrier END,
+        jt_segment_code = CASE WHEN excluded.jt_segment_code != '' THEN excluded.jt_segment_code ELSE parcels.jt_segment_code END,
+        jt_three_segment_code = CASE WHEN excluded.jt_three_segment_code != '' THEN excluded.jt_three_segment_code ELSE parcels.jt_three_segment_code END,
         updated_at = excluded.updated_at
     `);
 
@@ -518,6 +636,9 @@ export function upsertParcels(
         p.status,
         typeof p.scanCount === 'number' ? Math.max(0, p.scanCount) : 0,
         typeof p.scannedAt === 'number' ? p.scannedAt : null,
+        p.carrier === 'jt' || p.carrier === 'deppon' || p.carrier === 'generic' ? p.carrier : '',
+        (p.jtSegmentCode || '').trim().toUpperCase().slice(0, 32),
+        (p.jtThreeSegmentCode || '').trim().slice(0, 64),
         now,
         now
       );

@@ -12,8 +12,23 @@ export type ScanResultStatus = 'SUCCESS' | 'DUPLICATE' | 'EXCEPTION' | 'NOT_FOUN
 
 export type DataScope = 'recent' | 'all';
 
+export type CarrierType = 'jt' | 'deppon' | 'generic';
+
+export type ImportFilterMode = 'district' | 'jt_segment';
+
+export type DistrictSourceMode = 'smart' | 'declared';
+
+export interface ImportFilterPreferences {
+  filterMode: ImportFilterMode;
+  selectedDistricts: string[];
+  selectedJtSegments: string[];
+  districtSource: DistrictSourceMode;
+  hasSavedPrefs?: boolean;
+}
+
 export interface AppSettings {
   syncDays: number;
+  importFilterPrefs?: ImportFilterPreferences;
 }
 
 export interface LatLng {
@@ -71,6 +86,9 @@ export interface ParcelRecord {
   status: ParcelStatus;
   scanCount: number;
   scannedAt?: number | null;
+  carrier?: CarrierType;
+  jtSegmentCode?: string;
+  jtThreeSegmentCode?: string;
   createdAt?: number;
   updatedAt?: number;
 }
@@ -93,8 +111,20 @@ export interface ScanLogRecord {
 
 export interface RawExcelParcelRow {
   trackingNumber: string;
+  carrier: CarrierType;
   city: string;
   district: string;
+  declaredDistrict: string;
+  declaredCity: string;
+  parsedDistrict: string;
+  parsedCity: string;
+  districtMismatch: boolean;
+  isShortAddress: boolean;
+  strippedPii: boolean;
+  jtSegmentCode: string;
+  jtThreeSegmentCode: string;
+  jtLetter: string;
+  weightKg: number | null;
   rawAddress: string;
   cleanedAddress: string;
 }

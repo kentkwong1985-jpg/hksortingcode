@@ -11,6 +11,7 @@ import {
   exportParcels,
   getAllDispatchZones,
   getCachedGeocodeEntry,
+  getImportFilterPrefs,
   getParcelStats,
   getRecentSyncData,
   getSyncDays,
@@ -19,6 +20,7 @@ import {
   replaceAllDispatchZones,
   saveGeocodeCacheEntries,
   scanParcelInDb,
+  setImportFilterPrefs,
   setSyncDays,
   updateParcelResolutionDb,
   upsertParcels,
@@ -618,10 +620,13 @@ async function startServer() {
     });
   });
 
-  // App settings (e.g. scanner sync window days)
+  // App settings (scanner sync window days + Excel import district/segment filter preferences)
   app.get('/api/settings', (_req: Request, res: Response) => {
     try {
-      res.json({ syncDays: getSyncDays() });
+      res.json({
+        syncDays: getSyncDays(),
+        importFilterPrefs: getImportFilterPrefs(),
+      });
     } catch (err) {
       console.error('Get settings error:', err);
       res.status(500).json({ error: 'Failed to load settings' });
@@ -630,22 +635,47 @@ async function startServer() {
 
   app.put('/api/settings', (req: Request, res: Response) => {
     try {
-      const raw = (req.body as { syncDays?: unknown })?.syncDays;
-      const parsed = typeof raw === 'number' ? raw : Number(raw);
-      if (
-        !Number.isFinite(parsed) ||
-        !Number.isInteger(parsed) ||
-        parsed < MIN_SYNC_DAYS ||
-        parsed > MAX_SYNC_DAYS
-      ) {
-        res.status(400).json({
-          error: `同步日數必須為 ${MIN_SYNC_DAYS} 至 ${MAX_SYNC_DAYS} 之間的整數`,
-        });
-        return;
+      const body = (req.body || {}) as {
+        syncDays?: unknown;
+        importFilterPrefs?: {
+          filterMode?: unknown;
+          selectedDistricts?: unknown;
+          selectedJtSegments?: unknown;
+          districtSource?: unknown;
+        };
+      };
+
+      let savedSyncDays = getSyncDays();
+      if (body.syncDays !== undefined) {
+        const parsed = typeof body.syncDays === 'number' ? body.syncDays : Number(body.syncDays);
+        if (
+          !Number.isFinite(parsed) ||
+          !Number.isInteger(parsed) ||
+          parsed < MIN_SYNC_DAYS ||
+          parsed > MAX_SYNC_DAYS
+        ) {
+          res.status(400).json({
+            error: `同步日數必須為 ${MIN_SYNC_DAYS} 至 ${MAX_SYNC_DAYS} 之間的整數`,
+          });
+          return;
+        }
+        savedSyncDays = setSyncDays(parsed);
       }
-      const saved = setSyncDays(parsed);
-      broadcastSse('settings_updated', { syncDays: saved, ts: Date.now() });
-      res.json({ syncDays: saved });
+
+      let savedFilterPrefs = getImportFilterPrefs();
+      if (body.importFilterPrefs && typeof body.importFilterPrefs === 'object') {
+        savedFilterPrefs = setImportFilterPrefs(body.importFilterPrefs);
+      }
+
+      broadcastSse('settings_updated', {
+        syncDays: savedSyncDays,
+        importFilterPrefs: savedFilterPrefs,
+        ts: Date.now(),
+      });
+      res.json({
+        syncDays: savedSyncDays,
+        importFilterPrefs: savedFilterPrefs,
+      });
     } catch (err) {
       console.error('Update settings error:', err);
       res.status(500).json({ error: 'Failed to save settings' });
