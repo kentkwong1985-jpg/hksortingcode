@@ -8,6 +8,9 @@ import {
   ParcelStatus,
   ScanLogRecord,
   ScanResultStatus,
+  ZoneApplyMode,
+  ZonePublishResponse,
+  ZoneRematchPreviewResponse,
 } from '../types/sortation';
 
 export interface RecentSyncPayload {
@@ -105,6 +108,52 @@ export async function saveDispatchZonesLocal(zones: DispatchZone[]): Promise<Dis
   }
   const data = (await res.json()) as { zones: DispatchZone[] };
   return data.zones;
+}
+
+export async function previewZoneRematchLocal(params: {
+  zones: DispatchZone[];
+  applyMode: ZoneApplyMode;
+  removeOldCodes?: string[];
+}): Promise<ZoneRematchPreviewResponse> {
+  const res = await fetch('/api/zones/preview-rematch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const errBody = (await res.json()) as { error?: string };
+      if (errBody.error) detail = `：${errBody.error}`;
+    } catch {
+      // ignore non-json
+    }
+    throw new Error(`試算圖層影響失敗 (${res.status})${detail}`);
+  }
+  return (await res.json()) as ZoneRematchPreviewResponse;
+}
+
+export async function publishZonesWithRematchLocal(params: {
+  zones: DispatchZone[];
+  applyMode: ZoneApplyMode;
+  removeOldCodes?: string[];
+}): Promise<ZonePublishResponse> {
+  const res = await fetch('/api/zones/publish', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const errBody = (await res.json()) as { error?: string };
+      if (errBody.error) detail = `：${errBody.error}`;
+    } catch {
+      // ignore non-json
+    }
+    throw new Error(`發布圖層並重算失敗 (${res.status})${detail}`);
+  }
+  return (await res.json()) as ZonePublishResponse;
 }
 
 export async function upsertParcelsBatchLocal(parcels: ParcelRecord[]): Promise<void> {

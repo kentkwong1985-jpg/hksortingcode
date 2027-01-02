@@ -146,3 +146,71 @@ export interface ProviderStatus {
   maptilerConfigured: boolean;
   googleConfigured: boolean;
 }
+
+export type ZoneApplyMode = 'replace_all' | 'merge';
+
+export interface ZoneDiffSummary {
+  addedCodes: string[];
+  removedCodes: string[];
+  modifiedCodes: string[];
+  descChangedCodes: string[];
+  unchangedCount: number;
+}
+
+export interface ZoneOverlapWarning {
+  uploadedCode: string;
+  existingCode: string;
+}
+
+export interface ZoneTransitionGroup {
+  fromCode: string;
+  toCode: string;
+  fromStatus: ParcelStatus;
+  toStatus: ParcelStatus;
+  changeType: 'code_change' | 'to_out_of_zone' | 'from_out_of_zone';
+  count: number;
+}
+
+export interface ZoneRematchSample {
+  trackingNumber: string;
+  cleanedAddress: string;
+  fromCode: string;
+  toCode: string;
+  fromStatus: ParcelStatus;
+  toStatus: ParcelStatus;
+  changeType: 'code_change' | 'to_out_of_zone' | 'from_out_of_zone' | 'desc_only';
+  wasManualResolved: boolean;
+  scanCount: number;
+}
+
+export interface ZoneRematchSummary {
+  willChangeCodeCount: number;
+  willBecomeOutOfZoneCount: number;
+  willRecoverFromOutOfZoneCount: number;
+  willUpdateDescOnlyCount: number;
+  skippedNoCoordsCount: number;
+  skippedNoCoordsAffectedZoneCount: number;
+  skippedNoCoordsGeocodeFailCount: number;
+  affectedManualResolvedCount: number;
+  affectedScannedCount: number;
+  totalActionableCount: number;
+}
+
+export interface ZoneRematchPreviewResponse {
+  applyMode: ZoneApplyMode;
+  finalZoneCount: number;
+  keptExistingZones: Array<{ code: string; name: string }>;
+  diff: ZoneDiffSummary;
+  overlapWarnings: ZoneOverlapWarning[];
+  summary: ZoneRematchSummary;
+  transitions: ZoneTransitionGroup[];
+  sampleChanges: ZoneRematchSample[];
+}
+
+export interface ZonePublishResponse {
+  zones: DispatchZone[];
+  diff: ZoneDiffSummary;
+  summary: ZoneRematchSummary;
+  updatedParcelCount: number;
+}
+

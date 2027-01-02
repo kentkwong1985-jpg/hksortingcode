@@ -548,17 +548,43 @@ export function getAllDispatchZones(): DbDispatchZone[] {
   return rows.map(mapZoneRow);
 }
 
-export function replaceAllDispatchZones(zones: Omit<DbDispatchZone, 'updatedAt'>[]): DbDispatchZone[] {
+export function getAllParcelsForZoneRematch(): DbParcel[] {
+  const rows = db
+    .prepare(
+      `SELECT tracking_number, city, district, cleaned_address, lat, lng,
+              geocode_provider, geocode_confidence, geocode_expires_at,
+              dispatch_code, zone_name, zone_description, status,
+              scan_count, scanned_at, carrier, jt_segment_code, jt_three_segment_code,
+              created_at, updated_at
+       FROM parcels`
+    )
+    .all() as Record<string, unknown>[];
+  const zoneDescMap = getZoneDescriptionMap();
+  return rows.map((r) => mapParcelRow(r, zoneDescMap));
+}
+
+export function applyZonesAndRematchInDb(
+  zones: Omit<DbDispatchZone, 'updatedAt'>[],
+  parcelUpdates: Array<{
+    trackingNumber: string;
+    dispatchCode: string;
+    zoneName: string;
+    zoneDescription: string;
+    status: DbParcel['status'];
+  }>
+): { zones: DbDispatchZone[]; updatedParcelCount: number } {
   const now = Date.now();
+  let updatedParcelCount = 0;
+
   db.exec('BEGIN IMMEDIATE');
   try {
     db.exec('DELETE FROM dispatch_zones');
-    const insertStmt = db.prepare(`
+    const insertZoneStmt = db.prepare(`
       INSERT INTO dispatch_zones (id, code, name, description, source_field, color, bbox_json, polygons_json, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     for (const z of zones) {
-      insertStmt.run(
+      insertZoneStmt.run(
         z.id.slice(0, 128),
         z.code.slice(0, 64),
         z.name.slice(0, 120),
@@ -570,12 +596,42 @@ export function replaceAllDispatchZones(zones: Omit<DbDispatchZone, 'updatedAt'>
         now
       );
     }
+
+    if (parcelUpdates.length > 0) {
+      const updateParcelStmt = db.prepare(`
+        UPDATE parcels SET
+          dispatch_code = ?,
+          zone_name = ?,
+          zone_description = ?,
+          status = ?,
+          updated_at = ?
+        WHERE tracking_number = ?
+      `);
+
+      for (const u of parcelUpdates) {
+        const info = updateParcelStmt.run(
+          (u.dispatchCode || '').slice(0, 64),
+          (u.zoneName || '').slice(0, 120),
+          (u.zoneDescription || '').slice(0, 500),
+          u.status,
+          now,
+          u.trackingNumber
+        );
+        updatedParcelCount += Number(info.changes || 0);
+      }
+    }
+
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
-  return getAllDispatchZones();
+
+  return { zones: getAllDispatchZones(), updatedParcelCount };
+}
+
+export function replaceAllDispatchZones(zones: Omit<DbDispatchZone, 'updatedAt'>[]): DbDispatchZone[] {
+  return applyZonesAndRematchInDb(zones, []).zones;
 }
 
 export function upsertParcels(

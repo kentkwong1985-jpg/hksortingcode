@@ -8,8 +8,10 @@ import {
   GOOGLE_GEOCODE_TTL_MS,
   MAX_SYNC_DAYS,
   MIN_SYNC_DAYS,
+  applyZonesAndRematchInDb,
   exportParcels,
   getAllDispatchZones,
+  getAllParcelsForZoneRematch,
   getCachedGeocodeEntry,
   getImportFilterPrefs,
   getParcelStats,
@@ -30,6 +32,8 @@ import {
   buildHkAddressQueries,
   normalizeHkBuildingCacheKey,
 } from './server/hkAddress.ts';
+import { computeZoneRematchPreview } from './server/zoneDiff.ts';
+import type { ZoneApplyMode, ZoneInput } from './server/zoneDiff.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -701,6 +705,115 @@ async function startServer() {
     } catch (err) {
       console.error('Get zones error:', err);
       res.status(500).json({ error: 'Failed to load dispatch zones' });
+    }
+  });
+
+  app.post('/api/zones/preview-rematch', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        zones?: ZoneInput[];
+        applyMode?: unknown;
+        removeOldCodes?: unknown;
+      };
+      if (!Array.isArray(body.zones) || body.zones.length === 0) {
+        res.status(400).json({ error: 'zones array required' });
+        return;
+      }
+
+      purgeExpiredGoogleCoordinates();
+      const applyMode: ZoneApplyMode = body.applyMode === 'merge' ? 'merge' : 'replace_all';
+      const removeOldCodes = Array.isArray(body.removeOldCodes)
+        ? body.removeOldCodes.map((c) => String(c || '').trim()).filter(Boolean)
+        : [];
+
+      const existingZones = getAllDispatchZones();
+      const allParcels = getAllParcelsForZoneRematch();
+
+      const preview = computeZoneRematchPreview({
+        existingZones,
+        uploadedZones: body.zones,
+        allParcels,
+        applyMode,
+        removeOldCodes,
+      });
+
+      res.json({
+        applyMode,
+        finalZoneCount: preview.finalZones.length,
+        keptExistingZones: preview.keptExistingZones,
+        diff: preview.diff,
+        overlapWarnings: preview.overlapWarnings,
+        summary: preview.summary,
+        transitions: preview.transitions,
+        sampleChanges: preview.sampleChanges,
+      });
+    } catch (err) {
+      console.error('Preview zone rematch error:', err);
+      res.status(500).json({ error: '圖層差異試算失敗，請檢查 KML 幾何資料' });
+    }
+  });
+
+  app.post('/api/zones/publish', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        zones?: ZoneInput[];
+        applyMode?: unknown;
+        removeOldCodes?: unknown;
+      };
+      if (!Array.isArray(body.zones) || body.zones.length === 0) {
+        res.status(400).json({ error: 'zones array required' });
+        return;
+      }
+
+      purgeExpiredGoogleCoordinates();
+      const applyMode: ZoneApplyMode = body.applyMode === 'merge' ? 'merge' : 'replace_all';
+      const removeOldCodes = Array.isArray(body.removeOldCodes)
+        ? body.removeOldCodes.map((c) => String(c || '').trim()).filter(Boolean)
+        : [];
+
+      const existingZones = getAllDispatchZones();
+      const allParcels = getAllParcelsForZoneRematch();
+
+      const preview = computeZoneRematchPreview({
+        existingZones,
+        uploadedZones: body.zones,
+        allParcels,
+        applyMode,
+        removeOldCodes,
+      });
+
+      const result = applyZonesAndRematchInDb(
+        preview.finalZones.map((z) => ({
+          id: z.id,
+          code: z.code,
+          name: z.name,
+          description: z.description || '',
+          sourceField: z.sourceField,
+          color: z.color,
+          bbox: z.bbox,
+          polygons: z.polygons,
+        })),
+        preview.updates
+      );
+
+      broadcastSse('zones_updated', { count: result.zones.length, ts: Date.now() });
+      if (result.updatedParcelCount > 0) {
+        broadcastSse('parcels_updated', {
+          count: result.updatedParcelCount,
+          source: 'zone_rematch',
+          ts: Date.now(),
+        });
+      }
+
+      res.json({
+        zones: result.zones,
+        diff: preview.diff,
+        summary: preview.summary,
+        updatedParcelCount: result.updatedParcelCount,
+      });
+    } catch (err) {
+      console.error('Publish zones with rematch error:', err);
+      res.status(500).json({ error: '圖層發布與本地重算失敗，資料庫已自動回滾' });
     }
   });
 

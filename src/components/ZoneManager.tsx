@@ -1,13 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { Check, FileUp, Map as MapIcon, Sparkles, Upload } from 'lucide-react';
-import { DispatchZone, ParsedKmlFeature } from '../types/sortation';
+import { Check, Eye, FileUp, Map as MapIcon, Sparkles, Upload } from 'lucide-react';
+import {
+  DispatchZone,
+  ParsedKmlFeature,
+  ZoneApplyMode,
+  ZoneRematchPreviewResponse,
+} from '../types/sortation';
 import {
   buildSampleHongKongKml,
   mapFeaturesToDispatchZones,
   parseKmlOrKmz,
 } from '../utils/kmlParser';
-import { saveDispatchZonesLocal } from '../services/localDbService';
+import {
+  previewZoneRematchLocal,
+  publishZonesWithRematchLocal,
+} from '../services/localDbService';
 import { HongKongMapPreview } from './HongKongMapPreview';
+import { ZoneRematchPreviewPanel } from './ZoneRematchPreviewPanel';
 
 interface ZoneManagerProps {
   activeZones: DispatchZone[];
@@ -18,33 +27,69 @@ export const ZoneManager: React.FC<ZoneManagerProps> = ({ activeZones, onZonesSa
   const [stagedFeatures, setStagedFeatures] = useState<ParsedKmlFeature[] | null>(null);
   const [availableFields, setAvailableFields] = useState<string[]>([]);
   const [selectedField, setSelectedField] = useState<string>('name');
+  const [applyMode, setApplyMode] = useState<ZoneApplyMode>('replace_all');
+  const [removeOldCodes, setRemoveOldCodes] = useState<string[]>([]);
   const [selectedZoneCode, setSelectedZoneCode] = useState<string | null>(null);
+  const [rematchPreview, setRematchPreview] = useState<ZoneRematchPreviewResponse | null>(null);
+
   const [isParsing, setIsParsing] = useState(false);
+  const [isPreviewing, setIsPreviewing] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
+  const stagedZones = useMemo(() => {
+    if (!stagedFeatures) return [];
+    return mapFeaturesToDispatchZones(stagedFeatures, selectedField);
+  }, [stagedFeatures, selectedField]);
+
+  const uploadedCodeSet = useMemo(
+    () => new Set(stagedZones.map((z) => z.code)),
+    [stagedZones]
+  );
+
+  // Existing zones not present in uploaded file (candidates to remove during merge split e.g. old WTS)
+  const removableExistingZones = useMemo(() => {
+    if (applyMode !== 'merge' || !stagedFeatures) return [];
+    return activeZones.filter((z) => !uploadedCodeSet.has(z.code));
+  }, [applyMode, stagedFeatures, activeZones, uploadedCodeSet]);
+
   const previewZones = useMemo(() => {
     if (!stagedFeatures) return activeZones;
-    return mapFeaturesToDispatchZones(stagedFeatures, selectedField);
-  }, [stagedFeatures, selectedField, activeZones]);
+    if (applyMode === 'merge') {
+      const removeSet = new Set(removeOldCodes);
+      const kept = activeZones.filter(
+        (z) => !uploadedCodeSet.has(z.code) && !removeSet.has(z.code)
+      );
+      return [...stagedZones, ...kept];
+    }
+    return stagedZones;
+  }, [stagedFeatures, activeZones, applyMode, stagedZones, uploadedCodeSet, removeOldCodes]);
+
+  const resetPreview = () => {
+    setRematchPreview(null);
+    setErrorMsg(null);
+  };
 
   const handleFileUpload = async (file: File) => {
     setIsParsing(true);
     setErrorMsg(null);
     setStatusMsg(null);
+    setRematchPreview(null);
+    setRemoveOldCodes([]);
     try {
       const parsed = await parseKmlOrKmz(file);
       setStagedFeatures(parsed.features);
       setAvailableFields(parsed.availableFields);
 
-      // Prefer dispatch_code / code / ExtendedData field if present
       const preferred =
         parsed.availableFields.find((f) =>
           /^(dispatch_code|code|分撥代碼|分拨代码|zone|area)$/i.test(f)
         ) || parsed.availableFields[0] || 'name';
       setSelectedField(preferred);
-      setStatusMsg(`已解析 ${file.name}（共 ${parsed.features.length} 個多邊形地標），請確認欄位對應後發布至本地資料庫。`);
+      setStatusMsg(
+        `已解析 ${file.name}（共 ${parsed.features.length} 個多邊形地標），請確認欄位與套用方式後點擊「預覽影響並準備發布」。`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'KML/KMZ 解析失敗');
     } finally {
@@ -60,21 +105,81 @@ export const ZoneManager: React.FC<ZoneManagerProps> = ({ activeZones, onZonesSa
     await handleFileUpload(demoFile);
   };
 
-  const handlePublishZones = async () => {
-    if (!stagedFeatures || previewZones.length === 0) return;
+  const runDryRunPreview = async (
+    overrideMode?: ZoneApplyMode,
+    overrideRemoveCodes?: string[]
+  ) => {
+    if (!stagedFeatures || stagedZones.length === 0) return;
+    setIsPreviewing(true);
+    setErrorMsg(null);
+    try {
+      const modeToUse = overrideMode ?? applyMode;
+      const removeToUse = overrideRemoveCodes ?? removeOldCodes;
+      const result = await previewZoneRematchLocal({
+        zones: stagedZones,
+        applyMode: modeToUse,
+        removeOldCodes: modeToUse === 'merge' ? removeToUse : [],
+      });
+      setRematchPreview(result);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '試算圖層影響失敗');
+    } finally {
+      setIsPreviewing(false);
+    }
+  };
+
+  const handleConfirmPublish = async () => {
+    if (!stagedFeatures || stagedZones.length === 0) return;
     setIsSaving(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      await saveDispatchZonesLocal(previewZones);
+      const result = await publishZonesWithRematchLocal({
+        zones: stagedZones,
+        applyMode,
+        removeOldCodes: applyMode === 'merge' ? removeOldCodes : [],
+      });
       setStagedFeatures(null);
-      setStatusMsg(`已成功將 ${previewZones.length} 個分撥區域多邊形寫入本地 SQLite 資料庫並同步所有設備。`);
+      setRematchPreview(null);
+      setRemoveOldCodes([]);
+
+      const parts: string[] = [`已發布 ${result.zones.length} 個分撥區域`];
+      if (result.updatedParcelCount > 0) {
+        parts.push(`本地零 API 重算更新 ${result.updatedParcelCount} 筆受影響訂單`);
+      } else {
+        parts.push('無既有訂單需要更改分撥代碼');
+      }
+      if (result.summary.skippedNoCoordsCount > 0) {
+        parts.push(`略過無座標訂單 ${result.summary.skippedNoCoordsCount} 筆`);
+      }
+      setStatusMsg(`${parts.join('，')}，並已即時同步至所有現場掃描端。`);
       onZonesSaved?.();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '本地資料庫寫入失敗');
+      setErrorMsg(err instanceof Error ? err.message : '發布圖層並重算失敗');
     } finally {
       setIsSaving(false);
     }
+  };
+
+  const handleToggleRemoveOldCode = (code: string) => {
+    setRemoveOldCodes((prev) =>
+      prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]
+    );
+    resetPreview();
+  };
+
+  const handleQuickRemoveOverlapping = async (codes: string[]) => {
+    const merged = Array.from(new Set([...removeOldCodes, ...codes]));
+    setRemoveOldCodes(merged);
+    await runDryRunPreview('merge', merged);
+  };
+
+  const handleCancelStaging = () => {
+    setStagedFeatures(null);
+    setRematchPreview(null);
+    setRemoveOldCodes([]);
+    setStatusMsg(null);
+    setErrorMsg(null);
   };
 
   return (
@@ -83,7 +188,7 @@ export const ZoneManager: React.FC<ZoneManagerProps> = ({ activeZones, onZonesSa
         <div>
           <h1 className="text-2xl font-bold text-slate-900">KML / KMZ 分撥圖層管理</h1>
           <p className="text-sm text-slate-600 mt-1">
-            匯入包含香港各分撥區多邊形的 KML 或 KMZ 檔案，指定分撥代碼欄位並同步至所有現場掃描端。
+            匯入或更新香港分撥多邊形，發布前可預覽影響筆數並以既有座標零 API 本地重算受變動區域的訂單。
           </p>
         </div>
 
@@ -128,7 +233,10 @@ export const ZoneManager: React.FC<ZoneManagerProps> = ({ activeZones, onZonesSa
                 </label>
                 <select
                   value={selectedField}
-                  onChange={(e) => setSelectedField(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedField(e.target.value);
+                    resetPreview();
+                  }}
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600"
                 >
                   {availableFields.map((field) => (
@@ -139,23 +247,93 @@ export const ZoneManager: React.FC<ZoneManagerProps> = ({ activeZones, onZonesSa
                 </select>
               </div>
 
-              <div className="flex items-center gap-3">
+              {/* Apply Mode Segmented Control */}
+              {activeZones.length > 0 && (
+                <div className="space-y-2">
+                  <div className="text-xs font-semibold text-slate-700">圖層套用方式</div>
+                  <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setApplyMode('replace_all');
+                        setRemoveOldCodes([]);
+                        resetPreview();
+                      }}
+                      className={`px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                        applyMode === 'replace_all'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      整份圖層取代
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setApplyMode('merge');
+                        resetPreview();
+                      }}
+                      className={`px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                        applyMode === 'merge'
+                          ? 'bg-white text-slate-900 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      局部合併更新
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    {applyMode === 'replace_all'
+                      ? '以本次檔案作為完整圖層，系統仍只會重算有變動的區域。'
+                      : '僅新增或覆蓋本次檔案包含的區，其他未上傳的既有區域將保留。'}
+                  </p>
+                </div>
+              )}
+
+              {/* Optional Old Zone Removal Checklist for Split Updates in Merge Mode */}
+              {applyMode === 'merge' && removableExistingZones.length > 0 && (
+                <div className="space-y-1.5 p-3 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-[11px] font-semibold text-slate-700">
+                    同步移除的舊區（選填，如拆分舊 WTS 時勾選）
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                    {removableExistingZones.map((z) => {
+                      const checked = removeOldCodes.includes(z.code);
+                      return (
+                        <button
+                          key={z.id}
+                          type="button"
+                          onClick={() => handleToggleRemoveOldCode(z.code)}
+                          className={`px-2 py-1 rounded border text-xs font-mono-tabular inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                            checked
+                              ? 'border-rose-700 bg-rose-50 text-rose-800 font-semibold'
+                              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          {checked && <Check className="w-3 h-3" />}
+                          {z.code}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center gap-3 pt-1">
                 <button
                   type="button"
-                  onClick={handlePublishZones}
-                  disabled={isSaving}
-                  className="flex-1 px-4 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+                  onClick={() => runDryRunPreview()}
+                  disabled={isPreviewing || isSaving}
+                  className="flex-1 px-4 py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <Check className="w-4 h-4" />
-                  {isSaving ? '寫入資料庫中...' : `確認發布 (${previewZones.length} 區)`}
+                  <Eye className="w-4 h-4" />
+                  {isPreviewing ? '試算影響中...' : '預覽影響並準備發布'}
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    setStagedFeatures(null);
-                    setStatusMsg(null);
-                  }}
-                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  onClick={handleCancelStaging}
+                  disabled={isSaving}
+                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-medium rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
                 >
                   取消預覽
                 </button>
@@ -187,13 +365,26 @@ export const ZoneManager: React.FC<ZoneManagerProps> = ({ activeZones, onZonesSa
         </div>
       </div>
 
+      {/* Zero-API Rematch Dry-Run Preview Panel */}
+      {stagedFeatures && rematchPreview && (
+        <ZoneRematchPreviewPanel
+          preview={rematchPreview}
+          isPublishing={isSaving}
+          onConfirmPublish={handleConfirmPublish}
+          onCancel={() => setRematchPreview(null)}
+          onQuickRemoveOverlappingCodes={
+            applyMode === 'merge' ? handleQuickRemoveOverlapping : undefined
+          }
+        />
+      )}
+
       {/* Zones Data Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <MapIcon className="w-4 h-4 text-slate-500" />
             <h2 className="text-sm font-semibold text-slate-900">
-              {stagedFeatures ? '待發布圖層預覽清單' : '本地資料庫生效中分撥區域清單'}
+              {stagedFeatures ? '套用後圖層預覽清單' : '本地資料庫生效中分撥區域清單'}
             </h2>
           </div>
           <span className="text-xs text-slate-500 font-mono-tabular">
